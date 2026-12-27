@@ -1,0 +1,817 @@
+namespace jugular
+
+pub bundle All = { Mac, SkyLight, Ours, objc.BlockRuntime, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+
+/// AppKit may call back before a call returns, so nothing calls AppKit while the box is borrowed.
+pub struct App {
+    settings: Settings = Settings {}
+    config: Config
+    read_at: Option<std.time.Timestamp> = .None
+    trouble: str = ""
+    broken: bool = false
+    own: i32
+    view: Ref
+    panel: Ref
+    layers: Layers
+    hot: Option<(u32, Deed)> = .None
+    pressed: Option<(u32, Deed)> = .None
+    backdrop: Option<Ref> = .None
+    switcher: Switcher = Switcher {}
+    all: Vec<Win> = []
+    wins: Vec<Win> = []
+    layout: Layout = Layout {}
+    frame: Tile = Tile { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    typed: str = ""
+    which: u64 = 0
+    front: i32 = 0
+    running: Vec<Running> = []
+    unread: Map<i32, str> = Map.new()
+    silent: bool = false
+    menu: Option<Ref> = .None
+    update: Update = .Unknown
+    helper: Option<Ref> = .None
+    runs: bool = false
+    took: i64 = 0
+    memory: Memory = Memory {}
+    recents: Vec<u32> = []
+    icons: Map<i32, Ref> = Map.new()
+    shots: Map<u32, Ref> = Map.new()
+    taken: Map<u32, (u64, (u64, u64))> = Map.new()
+    sources: Map<u32, Source> = Map.new()
+    asks: Option<u64> = .None
+    wanted: Vec<u32> = []
+    asked: Set<u32> = Set.new()
+    busy: u64 = 0
+    round: u64 = 0
+    late: Option<u64> = .None
+    scale: f64 = 2.0
+    screen: Tile = Tile { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    timer: Option<Ref> = .None
+    shortcuts: Vec<u64> = []
+    claimed: Vec<Key> = []
+    keys: Vec<u64> = []
+    letters: Vec<(u32, u32)> = []
+    tap: Option<Ref> = .None
+    escapes: bool = false
+    changes: Option<u32> = .None
+    look_again: Vec<u64> = []
+    /// What the user closed by key. macOS shows it until it has faded out, but the next key is for the next window.
+    leaving: Vec<u32> = []
+    owed: Vec<Owed> = []
+    acted: i32 = 0
+    dock: Dock = Dock {}
+    window: Option<Ref> = .None
+    page: Option<Ref> = .None
+    tab: u64 = 0
+    picked: u64 = 0
+    setup: Setup = Setup {}
+    given: Vec<bool> = []
+    news: Vec<i32> = []
+    noticed: bool = false
+    fronts: bool = true
+    deaf: bool = false
+}
+
+fn with<R>(slot: u64, f: (mut App) -> R from { f }) -> R { std.hot.with_box_mut<App, R>(slot, f) }
+
+const SOON: f64 = 0.004
+const LATER: f64 = 0.016
+const CAPTURES: u64 = 4
+const SESSION: i32 = 0
+const FLAGS_CHANGED: u32 = 12
+const SESSION_TAP: u32 = 1
+const TAIL_OF_LIST: u32 = 1
+const LISTEN_ONLY: u32 = 1
+const PICTURES_AFTER: u64 = 100_000_000
+const ASK_AGAIN: f64 = 0.1
+const GIVE_UP: u64 = 3_000_000_000
+const LOOK_AGAIN: [u64; 3] = [120_000_000, 450_000_000, 1_200_000_000]
+
+fn send(slot: u64, input: Input) needs { All } {
+    let now = std.perf.now_ns()
+    let (action, target): (Action, Option<Win>) = with(slot) { mut a =>
+        let action = a.switcher.take(input, a.layout, now)
+        let at: Option<u64> = match action { .Focus { at } => .Some(at), .Do { at, .. } => .Some(at), _ => .None }
+        (action, if at is .Some(i) { a.wins.get_cloned(i) } else { .None })
+    }
+    match action {
+        .Nothing => {}
+        .Open { back, which } => {
+            close(slot)
+            open(slot, back, which, now)
+            tick(slot)
+        }
+        .Show => show(slot)
+        .Redraw => {
+            paint(slot)
+            point_at(slot, .None)
+        }
+        .Focus { .. } => {
+            let .Some(w) = target else { return close(slot) }
+            let (works, known) = with(slot) { mut a =>
+                a.setup.tried = a.setup.tried || (a.switcher.mode is .Keys && a.setup.page is .Shortcut)
+                (a.fronts, a.memory.elements.get_cloned(w.id))
+            }
+            focus(w, works, known)
+            // No notice tells of a switch between two windows of one app.
+            with(slot) { mut a => if !w.windowless { put_first(mut a.recents, w.id) } }
+            close(slot)
+            // Or the panel stays on the screen until the app has answered `raise`.
+            Mac.changes_flush(Mac.ca_transaction())
+            raise(w, known)
+        }
+        .Do { deed, .. } => {
+            let .Some(w) = target else { return }
+            let asked = act_or_owe(slot, w, deed, now)
+            let leaves = with(slot) { mut a =>
+                a.acted = w.pid
+                a.look_again = [now + wait for wait in LOOK_AGAIN]
+                !(asked is .No) && input is .Key { .. } && a.leave(w, deed)
+            }
+            if leaves { rearrange(slot) }
+        }
+        .Close => close(slot)
+    }
+}
+
+fn count_then_flags() -> (u32, u64) needs { Mac } {
+    let changes = Mac.event_count(SESSION, FLAGS_CHANGED)
+    (changes, Mac.flags(SESSION))
+}
+
+/// Mouse events that name no modifiers, such as those of remote control, clear `flag`. A real release also counts as a
+/// change of the modifiers, but macOS takes up to half a second to count.
+fn still_held(mut seen: Option<u32>, flag: bool, changes: u32) -> bool {
+    if flag { seen = .Some(changes) }
+    seen == .Some(changes)
+}
+
+fn hear_modifiers(slot: u64) needs { Mac } {
+    let old = with(slot) { mut a => a.tap }
+    if old is .Some(t) { return Mac.tap_on(t, true) }
+    let .Some(t) = Mac.tap(SESSION_TAP, TAIL_OF_LIST, LISTEN_ONLY, 1u64 << FLAGS_CHANGED, Mac.on_modifiers(), slot) else { return }
+    let source = Mac.tap_source(0, t, 0)
+    for name in ALWAYS { with_ns(name) { mode => Mac.loop_add(Mac.loop_main(), source, mode) } }
+    with(slot) { mut a => a.tap = .Some(t) }
+}
+
+@c_fn("jugular_modifiers")
+pub fn on_modifiers(proxy: u64, kind: u32, event: u64, slot: u64) -> u64 {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        // The other kinds say that macOS turned this off.
+        if kind != FLAGS_CHANGED { return event }
+        pooled() {
+            let flags = Mac.event_flags(event)
+            let released = with(slot) { mut a => a.switcher.mode is .Keys && !a.hold().held(flags) }
+            if released { send(slot, .Tick { held: false }) }
+        }
+        event
+    } }
+}
+
+fn came(mut at: Option<u64>, now: u64) -> bool {
+    let is_due = if at is .Some(t) { now >= t } else { false }
+    if is_due { at = .None }
+    is_due
+}
+
+fn tick(slot: u64) needs { All } {
+    let now = std.perf.now_ns()
+    if with(slot, { mut a => came(mut a.asks, now) }) { find_sources(slot) }
+    let (dock, due, late) = with(slot) { mut a =>
+        let late = came(mut a.late, now)
+        if late { a.acted = a.front }
+        let due = late || (!a.look_again.is_empty() && now >= a.look_again[0])
+        if due {
+            a.look_again.retain { at => at > now }
+            if a.look_again.is_empty() { a.leaving.clear() }
+        }
+        (a.switcher.phase is .Idle || a.switcher.mode is .Dock, due, late)
+    }
+    if late { read_unread(slot) }
+    if due { return refresh(slot) }
+    if dock { return dock_tick(slot) }
+    // Another program may have taken Escape from us, as the games overlay does with Command.
+    let escape = Mac.key_down(SESSION, KEY_ESCAPE)
+    if escape && !with(slot, { mut a => a.escapes }) { send(slot, .Escape) }
+    if !escape { with(slot) { mut a => a.escapes = false } }
+    let (changes, flags) = count_then_flags()
+    send(slot, .Tick { held: with(slot) { mut a => still_held(mut a.changes, a.hold().held(flags), changes) } })
+}
+
+/// Also while a menu of ours is open or a slider moves. macOS knows the name for all of them only by its address.
+const ALWAYS: [str; 2] = ["kCFRunLoopDefaultMode", "NSEventTrackingRunLoopMode"]
+
+fn start_timer(slot: u64, seconds: f64) needs { Mac } {
+    stop_timer(slot)
+    let timer = Mac.timer(Mac.ns_timer(), seconds, with(slot) { mut a => a.view }, Mac.selector(c"tick:"), .None, true)
+    for name in ALWAYS { with_ns(name) { mode => Mac.loop_timer(Mac.loop_main(), timer, mode) } }
+    with(slot) { mut a => a.timer = .Some(timer) }
+}
+
+fn stop_timer(slot: u64) needs { Mac } { if with(slot, { mut a => std.mem.replace(mut a.timer, .None) }) is .Some(t) { Mac.timer_stop(t) } }
+
+fn App.hold(a: App) -> Mods { if a.which < a.config.shortcuts.len() { a.config.shortcuts[a.which].hold } else { a.config.shortcuts[0].hold } }
+
+fn open(slot: u64, back: bool, which: u64, pressed: u64) needs { All } {
+    if !Mac.trusted() { return claim(slot) }
+    hear_modifiers(slot)
+    let meant = with(slot) { mut a => a.config.shortcuts.get_cloned(which) }
+    let fresh = reload(slot)
+    let .Some(at) = with(slot, { mut a => a.config.shortcuts.view_of().find_index { s => if meant is .Some(m) { s.hold == m.hold && s.key == m.key } else { false } } }) else { return close(slot) }
+    look(slot, [])
+    let (front, (area, scale), letters) = (frontmost_pid(), pointer_screen(true), layout_letters())
+    let escapes = Mac.key_down(SESSION, KEY_ESCAPE)
+    let (hold, search) = with(slot) { mut a =>
+        a.screen = area
+        a.scale = scale
+        a.changes = .None
+        a.escapes = escapes
+        a.typed = ""
+        a.which = at
+        a.front = front
+        a.switcher.mode = .Keys
+        a.choose()
+        a.switcher.begin(a.wins.len(), a.start(back), back, pressed, a.config.show_delay)
+        // macOS tells nobody of the release of a key that `claim` gave back and took again.
+        if fresh { a.switcher.repeat_at = .None }
+        (a.hold(), a.config.letters_search)
+    }
+    let keys = [k.0 for k in register(open_keys(letters, hold, search)) if k.0 != 0]
+    with(slot) { mut a =>
+        a.keys = keys.clone()
+        a.letters = letters.clone()
+    }
+    place(slot)
+    let (panel, any) = with(slot) { mut a => (a.panel, a.layout.tiles.len() > 0) }
+    gently(0.0) { Mac.set_alpha(Mac.animator(panel), 0.0) }
+    Mac.set_alpha(panel, 0.0)
+    Mac.set_ignores_mouse(panel, true)
+    if any { Mac.show(panel) }
+    start_timer(slot, SOON)
+}
+
+fn App.start(a: App, back: bool) -> u64 {
+    let n = a.wins.len()
+    if n < 2 { return 0 }
+    let used: Vec<u64> = []
+    for w in a.all { if a.wins.view_of().find_index({ x => x.id == w.id }) is .Some(i) { used.push(i) } }
+    let .Some(first) = used.get_cloned(0) else { return if back { n - 1 } else { 0 } }
+    if back { return (first + n - 1) % n }
+    let in_use = a.wins[first].id == a.all[0].id && a.wins[first].pid == a.front && a.wins[first].onscreen
+    if in_use { used.get_cloned(1) ?? (first + 1) % n } else { first }
+}
+
+fn App.choose(mut a: App) {
+    let dock = a.switcher.mode is .Dock
+    let s = a.config.shortcuts[if a.which < a.config.shortcuts.len() { a.which } else { 0 }].clone()
+    let wins = [w.clone() for w in a.all if if dock { w.pid == a.front && !excluded(w, a.config.exceptions) } else { wanted(w, s, a.config.exceptions, a.screen, a.front) }]
+    put_in_order(mut wins, a.config.order)
+    if !dock {
+        let more = [w.clone() for w in without_window(a.running, a.all, a.own) if wanted(w, s, a.config.exceptions, a.screen, a.front)]
+        put_in_order(mut more, if a.config.order is .Recent { .Title } else { a.config.order })
+        for w in move more { wins.push(move w) }
+    }
+    wins = search(wins, a.typed)
+    wins.retain { w => !a.leaving.contains(w.id) }
+    let look = a.look(wins.len())
+    let aspects = [w.width / w.height for w in wins]
+    a.layout = arrange(aspects, look, a.screen.w * 0.9, a.screen.h * 0.9)
+    if dock && a.layout.look.size < look.size * 0.6 { a.layout = arrange(aspects, Look { style: .List, ..look }, a.screen.w * 0.9, a.screen.h * 0.9) }
+    wins.truncate(a.layout.tiles.len())
+    a.wins = move wins
+}
+
+fn App.look(a: App, n: u64) -> Look {
+    let c = a.config
+    let list = c.list_from > 0 && n >= c.list_from
+    Look {
+        style: if list { .List } else { c.style }
+        size: if a.switcher.mode is .Dock { c.dock_size } else if c.style is .Icons { c.size * 0.6 } else { c.size }
+        pad: c.spacing, text: c.text, header: if a.typed.is_empty() { 0.0 } else { HEADER }
+    }
+}
+
+fn refresh(slot: u64) needs { All } {
+    look(slot, [with(slot) { mut a => a.acted }])
+    rearrange(slot)
+}
+
+fn rearrange(slot: u64) needs { All } {
+    let nothing = with(slot) { mut a =>
+        if a.switcher.phase is .Idle { return true }
+        let chosen = if a.switcher.at < a.wins.len() { a.wins[a.switcher.at].id } else { 0 }
+        a.choose()
+        a.switcher.recount(a.wins.len(), a.wins.view_of().find_index { w => w.id == chosen })
+        a.ask_soon()
+        a.wins.is_empty() && a.typed.is_empty()
+    }
+    if nothing { close(slot) } else { place(slot) }
+}
+
+/// What the user asked of a window while its app was too busy to answer.
+struct Owed { w: Win, deed: Deed, until: u64 }
+
+fn act_or_owe(slot: u64, w: Win, deed: Deed, now: u64) -> Answer needs { Private } {
+    let (waits, known) = with(slot) { mut a => (a.owed.view_of().any({ o => o.w.pid == w.pid }), a.memory.elements.get_cloned(w.id)) }
+    let answer = if waits { .Busy } else { act(w, deed, known) }
+    if answer is .Busy {
+        let (view, first) = with(slot) { mut a =>
+            a.owed.push(Owed { w: w.clone(), deed, until: now + GIVE_UP })
+            (a.view, a.owed.len() == 1)
+        }
+        if first { later(ASK_AGAIN, view, c"owed:") }
+    }
+    answer
+}
+
+@c_fn("jugular_owed")
+pub fn on_owed(view: Ref, cmd: objc.ObjcSel, timer: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight } {
+        let slot = slot_of(view)
+        if slot == 0 { return }
+        pooled() {
+            let next: Option<(Win, Deed, u64, Option<Ref>)> = with(slot) { mut a => if a.owed.is_empty() { .None } else { .Some((a.owed[0].w.clone(), a.owed[0].deed, a.owed[0].until, a.memory.elements.get_cloned(a.owed[0].w.id))) } }
+            let .Some((w, deed, until, known)) = next else { return }
+            let answer = act(w, deed, known)
+            let now = std.perf.now_ns()
+            if answer is .Busy && now < until { return later(ASK_AGAIN, view, c"owed:") }
+            let more = with(slot) { mut a =>
+                a.owed.retain { o => !(o.w.id == w.id && o.deed == deed) }
+                if !(a.switcher.phase is .Idle) { a.look_again = [now + wait for wait in LOOK_AGAIN] }
+                !a.owed.is_empty()
+            }
+            if more { later(0.0, view, c"owed:") }
+        }
+    } }
+}
+
+fn App.leave(mut a: App, w: Win, deed: Deed) -> bool {
+    let ids: Vec<u32> = match deed {
+        .Close => [w.id]
+        .Quit => [x.id for x in a.wins if x.pid == w.pid]
+        _ => return false
+    }
+    if ids.len() == a.wins.len() { return false }
+    a.leaving.append_copy(ids)
+    if deed is .Quit { a.leaving.push(WINDOWLESS | w.pid.to_u32()) }
+    true
+}
+
+fn App.ask_soon(mut a: App) { if a.switcher.phase is .Shown { a.asks = .Some(0) } }
+
+fn type_letter(slot: u64, letter: u32) needs { All } {
+    let nothing = with(slot) { mut a =>
+        if a.switcher.phase is .Idle || (letter == 0 && a.typed.is_empty()) { return true }
+        if letter != 0 { std.text.push_scalar(mut a.typed, letter) }
+        else { a.typed = a.typed[0..a.typed.len() - 1].clone() }
+        a.choose()
+        a.switcher.recount(a.wins.len(), if a.wins.is_empty() { .None } else if a.typed.is_empty() { .Some(a.start(false)) } else { .Some(0) })
+        a.ask_soon()
+        false
+    }
+    if !nothing { place(slot) }
+}
+
+fn look(slot: u64, asks: Vec<i32>) needs { Private } {
+    let (memory, recents, own) = with(slot) { mut a => (std.mem.replace(mut a.memory, Memory {}), std.mem.take(mut a.recents), a.own) }
+    for pid in asks { if pid != own { memory.ask(pid) } }
+    let wins = scan(mut memory, mut recents, own)
+    let fresh = with(slot) { mut a =>
+        let pids = [w.pid for w in wins if !a.icons.contains(w.pid)]
+        for r in a.running { if !a.icons.contains(r.pid) { pids.push(r.pid) } }
+        pids
+    }
+    let icons: Vec<(i32, Ref)> = []
+    for pid in fresh {
+        if running(pid) is .Some(app) && Mac.app_icon(app) is .Some(icon) { icons.push((pid, Mac.retain(icon))) }
+    }
+    let dead: Vec<Ref> = []
+    let a = std.hot.box_take<App>(slot)
+    for (pid, icon) in icons { if a.icons.contains(pid) { dead.push(icon) } else { a.icons.insert(pid, icon) } }
+    let gone = [pid for pid in a.icons.keys_view() if !wins.view_of().any { w => w.pid == pid } && !a.running.view_of().any { r => r.pid == pid }]
+    for pid in gone { if a.icons.remove(pid) is .Some(icon) { dead.push(icon) } }
+    let closed = [id for id in a.shots.keys_view() if !wins.view_of().any { w => w.id == id }]
+    for id in closed {
+        if a.shots.remove(id) is .Some(shot) { dead.push(shot) }
+        let _ = a.taken.remove(id)
+    }
+    let lost = [id for id in a.sources.keys_view() if !wins.view_of().any { w => w.id == id }]
+    for id in lost { if a.sources.remove(id) is .Some(s) && s.window is .Some(w) { dead.push(w) } }
+    a.memory = move memory
+    a.recents = move recents
+    a.all = move wins
+    std.hot.box_put<App>(slot, move a)
+    for o in dead { Mac.release(o) }
+}
+
+/// Notices come in pairs, for the app that goes and the one that comes, so this waits for more and then looks once.
+fn hear_of(slot: u64, pid: i32) needs { All } {
+    let (idle, dock) = with(slot) { mut a => (a.switcher.phase is .Idle, a.switcher.mode is .Dock) }
+    if !idle && dock { close(slot) }
+    if !idle && !dock {
+        let running = running_apps()
+        with(slot) { mut a => a.running = running.clone() }
+    }
+    let (view, waits) = with(slot) { mut a =>
+        if pid != 0 && !a.news.contains(pid) { a.news.push(pid) }
+        (a.view, std.mem.replace(mut a.noticed, true))
+    }
+    if !waits { later(TOGETHER, view, c"noticed:") }
+}
+
+fn later(seconds: f64, target: Ref, what: std.ffi.CStr) needs { Mac } { let _ = Mac.timer(Mac.ns_timer(), seconds, target, Mac.selector(what), .None, false) }
+
+const TOGETHER: f64 = 0.03
+
+@c_fn("jugular_noticed")
+pub fn on_noticed(view: Ref, cmd: objc.ObjcSel, timer: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        if slot == 0 { return }
+        if with(slot, { mut a => !a.noticed || (!(a.switcher.phase is .Idle) && a.switcher.mode is .Keys) }) { return }
+        pooled() { note(slot) }
+    } }
+}
+
+fn note(slot: u64) needs { All } {
+    let running = running_apps()
+    let news = with(slot) { mut a =>
+        a.noticed = false
+        a.running = running.clone()
+        a.memory.regular = Map.new()
+        std.mem.take(mut a.news)
+    }
+    // A new Space names no app, but the one in front may be in full screen now.
+    look(slot, if news.is_empty() && !knows_fullscreen() { [frontmost_pid()] } else { news })
+    let _ = reload(slot)
+    watch_dock(slot)
+    mind_front(slot)
+}
+
+fn mind_front(slot: u64) needs { All } {
+    let front = frontmost_pid()
+    with(slot) { mut a =>
+        let name = ""
+        for r in a.running { if r.pid == front { name = r.name.clone() } }
+        let full = a.all.view_of().any { w => w.pid == front && w.onscreen && w.fullscreen }
+        a.silent = silent(name, full, a.config.exceptions)
+    }
+    claim(slot)
+}
+
+fn read_unread(slot: u64) needs { Mac } {
+    let (wants, running) = with(slot) { mut a => (a.config.badges, a.running.clone()) }
+    let unread: Map<i32, str> = if wants { dock_labels(running) } else { Map.new() }
+    with(slot) { mut a => a.unread = unread.clone() }
+}
+
+/// The height of the first screen, from whose bottom AppKit counts and from whose top all else does.
+fn first_height() -> f64 needs { Mac } {
+    let screens = Mac.screens(Mac.ns_screen())
+    if Mac.count(screens) == 0 { 0.0 } else { Mac.frame(Mac.at(screens, 0)).size.height }
+}
+
+fn pointer() -> objc.CgPoint needs { Mac } {
+    let p = Mac.mouse(Mac.ns_event())
+    objc.CgPoint { x: p.x, y: first_height() - p.y }
+}
+
+fn pointer_screen(free: bool) -> (Tile, f64) needs { Mac } {
+    let p = pointer()
+    let top = first_height()
+    let screens = Mac.screens(Mac.ns_screen())
+    let best: Option<Ref> = if Mac.count(screens) > 0 { .Some(Mac.at(screens, 0)) } else { .None }
+    for i in 0..Mac.count(screens) {
+        let f = Mac.frame(Mac.at(screens, i))
+        // The pointer can rest on the last line.
+        if (Tile { x: f.origin.x, y: top - f.origin.y - f.size.height, w: f.size.width, h: f.size.height + 1.0 }).has(p.x, p.y) { best = .Some(Mac.at(screens, i)) }
+    }
+    let .Some(s) = best else { return (Tile { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, 1.0) }
+    let f = if free { Mac.visible_frame(s) } else { Mac.frame(s) }
+    (Tile { x: f.origin.x, y: top - f.origin.y - f.size.height, w: f.size.width, h: f.size.height }, Mac.scale(s))
+}
+
+fn show(slot: u64) needs { Mac } {
+    let (panel, keys, any) = with(slot) { mut a =>
+        let now = std.perf.now_ns()
+        let news = a.wins.view_of().any { w => !w.windowless && !a.shots.contains(w.id) }
+        a.asks = .Some(now + (if news { 0 } else { PICTURES_AFTER }))
+        if a.switcher.mode is .Keys { a.late = .Some(now + PICTURES_AFTER) }
+        (a.panel, a.switcher.mode is .Keys, a.layout.tiles.len() > 0)
+    }
+    if !keys { place(slot) }
+    let fades = !keys && with(slot) { mut a => !a.dock.warm }
+    if fades { Mac.set_alpha(panel, 0.0) } else { gently(0.0) { Mac.set_alpha(Mac.animator(panel), 1.0) } }
+    if fades { gently(0.14) { Mac.set_alpha(Mac.animator(panel), 1.0) } } else { Mac.set_alpha(panel, 1.0) }
+    Mac.set_ignores_mouse(panel, false)
+    if any { Mac.show(panel) }
+    if keys { start_timer(slot, LATER) }
+}
+
+fn place(slot: u64) needs { Mac } {
+    let top = first_height()
+    let (panel, view, f) = with(slot) { mut a =>
+        let (s, w, h) = (a.screen, a.layout.w, a.layout.h)
+        let (x, y) = if a.switcher.mode is .Dock { beside(a.dock.icon, s, w, h) } else { (s.x + (s.w - w) / 2.0, s.y + (s.h - h) / 2.0) }
+        a.frame = Tile { x: x.floor(), y: y.floor(), w, h }
+        (a.panel, a.view, a.frame)
+    }
+    point_at(slot, .None)
+    Mac.set_window_frame(panel, rect(f.x, top - f.y - f.h, f.w, f.h), false)
+    Mac.set_frame(view, rect(0.0, 0.0, f.w, f.h))
+    paint(slot)
+    Mac.invalidate_shadow(panel)
+}
+
+fn close(slot: u64) needs { Mac } {
+    let (panel, tap, keys, view, missed) = with(slot) { mut a =>
+        a.asks = .None
+        a.late = .None
+        a.wanted.clear()
+        a.asked = Set.new()
+        a.busy = 0
+        a.round += 1
+        a.look_again.clear()
+        a.leaving.clear()
+        a.switcher.phase = .Idle
+        a.pressed = .None
+        (a.panel, a.tap, std.mem.take(mut a.keys), a.view, a.noticed)
+    }
+    Mac.hide(panel, .None)
+    if missed { later(TOGETHER, view, c"noticed:") }
+    point_at(slot, .None)
+    if tap is .Some(t) { Mac.tap_on(t, false) }
+    stop_timer(slot)
+    for k in keys { let _ = Mac.key_unregister(k) }
+}
+
+fn settings_path() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/.config/jugular/config.json" }
+
+fn settings_file() -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = settings_path()
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path }
+}
+
+fn reload(slot: u64) -> bool needs { All } {
+    let path = settings_file()
+    let changed: Option<std.time.Timestamp> = try { .Some(std.sys.Fs.lstat(path)?.modified) } catch { std.sys.IoError { .. } => .None }
+    let before = with(slot) { mut a => std.mem.replace(mut a.read_at, changed) }
+    if changed == before { return false }
+    let (read, trouble): (Option<Settings>, str) = if changed is .None { (.Some(Settings {}), "") } else { load(path) }
+    if !trouble.is_empty() { say("jugular: $trouble") }
+    with(slot) { mut a =>
+        a.broken = !trouble.is_empty()
+        a.trouble = trouble.clone()
+    }
+    if read is .Some(s) { apply(slot, move s) }
+    again(slot)
+    true
+}
+
+const KEEPS: str = "Your next change keeps a copy beside it."
+
+fn load(path: str) -> (Option<Settings>, str) needs { std.sys.Fs } {
+    try {
+        let (s, wrong) = Settings.read(std.sys.Fs.read_text(path)?)?
+        (.Some(s), if wrong.is_empty() { "" } else { "Unknown in config.json: ${std.text.join(wrong, ", ")}. $KEEPS" })
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => (.None, "config.json has a mistake. $KEEPS")
+    }
+}
+
+const COMMAND_TAB: i32 = 1
+const COMMAND_SHIFT_TAB: i32 = 2
+const SYSTEM_KEYS: [i32; 2] = [COMMAND_TAB, COMMAND_SHIFT_TAB]
+
+fn remembered(name: str) -> i64 needs { Mac } { with_ns(name) { k => Mac.saved(Mac.defaults(Mac.ns_defaults()), k) } }
+fn remember_number(name: str, n: i64) needs { Mac } { with_ns(name) { k => Mac.save(Mac.defaults(Mac.ns_defaults()), n, k) } }
+
+/// macOS leaves Command with ` to whoever asks for it.
+fn system_keys(shortcuts: Vec<Shortcut>) -> Vec<i32> { if shortcuts.view_of().any({ s => s.hold.flags == COMMAND && s.key == "tab" }) { [COMMAND_TAB, COMMAND_SHIFT_TAB] } else { [] } }
+
+fn spare_command(mut shortcuts: Vec<Shortcut>) {
+    for i in 0..shortcuts.len() { if shortcuts[i].hold.flags == COMMAND && (shortcuts[i].key == "tab" || shortcuts[i].key == "grave") { shortcuts[i].hold = Mods { flags: OPTION } } }
+}
+
+fn apply(slot: u64, move s: Settings) needs { All } {
+    let next = s.config()
+    if !lends_keys() && !system_keys(next.shortcuts).is_empty() {
+        say("jugular: this macOS does not give away Command-Tab, so hold Option")
+        spare_command(mut next.shortcuts)
+    }
+    let old = with(slot) { mut a =>
+        a.settings = s.clone()
+        std.mem.replace(mut a.config, next.clone())
+    }
+    if (old.material, old.theme, old.corners) != (next.material, next.theme, next.corners) { dress(slot) }
+    watch_dock(slot)
+    show_menu(slot)
+    mind_front(slot)
+}
+
+fn claim(slot: u64) needs { All } {
+    let (trusted, letters) = (Mac.trusted(), layout_letters())
+    let (on, shortcuts, keys, done, dead) = with(slot) { mut a =>
+        let on = trusted && !a.silent
+        let keys = if on { shortcut_keys(a.config.shortcuts, letters) } else { [] }
+        // The permission took the tap with it.
+        let dead: Option<Ref> = if trusted { .None } else { std.mem.replace(mut a.tap, .None) }
+        (on, a.config.shortcuts.clone(), keys, keys == a.claimed && !a.given.contains(false), dead)
+    }
+    if dead is .Some(t) {
+        Mac.tap_end(t)
+        Mac.release(t)
+    }
+    replace_system(slot, if on { system_keys(shortcuts) } else { [] })
+    if done { return }
+    let old = with(slot) { mut a => std.mem.take(mut a.shortcuts) }
+    for k in old { let _ = Mac.key_unregister(k) }
+    let got = register(keys)
+    let given = if on { [false for _ in shortcuts] } else { [] }
+    for i in 0..keys.len() { if got[i].1 && keys[i].id % 2 == 0 { given[((keys[i].id - FIRST_SHORTCUT) / 2).to_u64()] = true } }
+    let news = with(slot) { mut a =>
+        a.shortcuts = [k.0 for k in got if k.0 != 0]
+        a.claimed = keys.clone()
+        std.mem.replace(mut a.given, given.clone()) != given
+    }
+    if news && given.contains(false) { say("jugular: another program has one of the shortcuts too") }
+    if on {
+        let fronts = warm_up()
+        with(slot) { mut a => a.fronts = fronts }
+    }
+}
+
+fn replace_system(slot: u64, wants: Vec<i32>) needs { Private } {
+    let saved = remembered("took")
+    let took = from_bits(saved | with(slot) { mut a => a.took })
+    let have = [id for id in wants if took.contains(id) || has_system_key(id)]
+    if !have.view_of().all({ id => took.contains(id) }) { remember_number("took", as_bits(took) | as_bits(have)) }
+    for id in took { if !have.contains(id) { set_system_key(id, true) } }
+    for id in have { if has_system_key(id) { set_system_key(id, false) } }
+    if as_bits(have) != saved { remember_number("took", as_bits(have)) }
+    with(slot) { mut a => a.took = as_bits(have) }
+}
+
+fn as_bits(ids: Vec<i32>) -> i64 {
+    let out: i64 = 0
+    for id in SYSTEM_KEYS { if ids.contains(id) { out |= 1i64 << id.to_i64() } }
+    out
+}
+fn from_bits(bits: i64) -> Vec<i32> { [id for id in SYSTEM_KEYS if bits >> id.to_i64() & 1 == 1] }
+
+fn give_back(slot: u64) needs { Private } {
+    for id in from_bits(remembered("took") | with(slot) { mut a => a.took }) { set_system_key(id, true) }
+    remember_number("took", 0)
+}
+
+const KEY_ESCAPE: u16 = 53
+const KEY_TAB: u32 = 48
+const GRAVE: u32 = 50
+const KEY_SPACE: u32 = 49
+const KEY_ERASE: u32 = 51
+const SIGNATURE: u32 = 0x6a75676c
+
+@derive(Copy, Eq) struct Key { code: u32, mods: Mods, id: u32 }
+
+const FIRST_DEED: u32 = 20
+const FIRST_LETTER: u32 = 100
+const FIRST_SHORTCUT: u32 = 200
+const DEED_KEYS: [(u32, Deed); 5] = [('w', .Close), ('m', .Minimize), ('f', .Zoom), ('q', .Quit), ('h', .Hide)]
+
+fn code_of(key: str, letters: Vec<(u32, u32)>) -> Option<u32> {
+    match key {
+        "tab" => return .Some(KEY_TAB)
+        "space" => return .Some(KEY_SPACE)
+        "grave" => return .Some(GRAVE)
+        _ => {}
+    }
+    for (code, letter) in letters { if key.len() == 1 && key.byte(0).to_u32() == letter { return .Some(code) } }
+    .None
+}
+
+fn shortcut_keys(shortcuts: Vec<Shortcut>, letters: Vec<(u32, u32)>) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    for i in 0..shortcuts.len() {
+        let .Some(code) = code_of(shortcuts[i].key, letters) else { continue }
+        let mods = shortcuts[i].hold
+        if keys.view_of().any({ k => k.code == code && k.mods == mods }) { continue }
+        keys.push(Key { code, mods, id: FIRST_SHORTCUT + i.to_u32() * 2 })
+        keys.push(Key { code, mods: mods.with(SHIFT_FLAG), id: FIRST_SHORTCUT + i.to_u32() * 2 + 1 })
+    }
+    keys
+}
+
+fn open_keys(letters: Vec<(u32, u32)>, hold: Mods, search: bool) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    let holds = [hold, hold.with(SHIFT_FLAG)]
+    for (code, id) in [(123u32, 3u32), (124, 4), (126, 5), (125, 6), (36, 7), (53, 8)] { for mods in holds { keys.push(Key { code, mods, id }) } }
+    // Never Control and Command alone: with Q they lock the screen.
+    let locks = hold.flags == CONTROL | COMMAND
+    let more = hold.with(if hold.flags & OPTION == 0 { OPTION } else if hold.flags & COMMAND == 0 { COMMAND } else { CONTROL })
+    for (code, letter) in letters {
+        for i in 0..DEED_KEYS.len {
+            let acts = if search || (locks && letter == 'q') { more } else { hold }
+            if DEED_KEYS[i].0 == letter { for mods in [acts, acts.with(SHIFT_FLAG)] { keys.push(Key { code, mods, id: FIRST_DEED + i.to_u32() }) } }
+        }
+        // Command and Shift with a digit takes pictures of the screen.
+        if search { for mods in holds { if mods == hold || letter >= 'a' { keys.push(Key { code, mods, id: FIRST_LETTER + code }) } } }
+    }
+    if search { for code in [KEY_ERASE, KEY_SPACE] { for mods in holds { keys.push(Key { code, mods, id: FIRST_LETTER + code }) } } }
+    keys
+}
+
+@derive(Copy, Eq, Show) enum Press { Give { input: Input }, Type { letter: u32 } }
+
+fn press_of(id: u32, letters: Vec<(u32, u32)>) -> Option<Press> {
+    let input: Input = match id {
+        3 => .Left
+        4 => .Right
+        5 => .Up
+        6 => .Down
+        7 => .Enter
+        8 => .Escape
+        _ => {
+            if id >= FIRST_SHORTCUT { return .Some(.Give { input: .Tab { back: id % 2 == 1, which: ((id - FIRST_SHORTCUT) / 2).to_u64() } }) }
+            if id >= FIRST_DEED && id < FIRST_DEED + DEED_KEYS.len.to_u32() { return .Some(.Give { input: .Key { deed: DEED_KEYS[(id - FIRST_DEED).to_u64()].1 } }) }
+            if id < FIRST_LETTER { return .None }
+            let code = id - FIRST_LETTER
+            if code == KEY_ERASE { return .Some(.Type { letter: 0 }) }
+            if code == KEY_SPACE { return .Some(.Type { letter: ' ' }) }
+            for (c, letter) in letters { if c == code { return .Some(.Type { letter }) } }
+            return .None
+        }
+    }
+    .Some(.Give { input })
+}
+
+fn App.typed_instead(a: App, press: Press) -> Press {
+    let .Give { input } = press else { return press }
+    let .Tab { which, .. } = input else { return press }
+    if a.switcher.phase is .Idle || !(a.switcher.mode is .Keys) || !a.config.letters_search || which >= a.config.shortcuts.len() { return press }
+    let key = a.config.shortcuts[which].key
+    if which == a.which || key.len() != 1 || a.config.shortcuts[which].hold != a.hold() { return press }
+    .Type { letter: key.byte(0).to_u32() }
+}
+
+/// Command with Tab macOS never lets go, also when it is off there.
+fn register(keys: Vec<Key>) -> Vec<(u64, bool)> needs { Mac } {
+    let got: Vec<(u64, bool)> = []
+    let target = Mac.key_target()
+    for k in keys {
+        let key: u64 = 0
+        let alone = false
+        for how in [EXCLUSIVE, 0] {
+            if key == 0 && Mac.key_register(k.code, k.mods.carbon(), HotKeyId { signature: SIGNATURE, id: k.id }, target, how, mut key) == 0 { alone = how == EXCLUSIVE }
+        }
+        got.push((key, alone || (key != 0 && k.code == KEY_TAB && k.mods.with(SHIFT_FLAG).flags == COMMAND | SHIFT_FLAG)))
+    }
+    got
+}
+
+const EXCLUSIVE: u32 = 1
+const DIRECT_OBJECT: u32 = 0x2d2d2d2d
+const HOT_KEY_ID: u32 = 0x686b6964
+const KEY_DISPLAY: u16 = 3
+const NO_DEAD_KEYS: u32 = 1
+
+fn layout_letters() -> Vec<(u32, u32)> needs { Mac, std.Unsafe } {
+    let out: Vec<(u32, u32)> = []
+    let .Some(source) = Mac.layout_source() else { return out }
+    defer Mac.release(source)
+    let .Some(data) = Mac.layout_property(source, Mac.layout_data_key().read()) else { return out }
+    let (layout, keyboard) = (Mac.data_bytes(data), Mac.keyboard_kind().to_u32())
+    // 2 is Shift, which some layouts, such as French, want for digits.
+    for shift in [0u32, 2] {
+        for code in 0u32..KEY_SPACE {
+            let (dead, count, units): (u32, u64, u64) = (0, 0, 0)
+            let failed = Mac.translate(layout, code.to_u16(), KEY_DISPLAY, shift, keyboard, NO_DEAD_KEYS, mut dead, 4, mut count, mut units) != 0
+            let c = (units & 0xffff).to_u32()
+            if failed || count != 1 || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { continue }
+            if !out.view_of().any({ k => k.0 == code || k.1 == c }) { out.push((code, c)) }
+        }
+    }
+    out
+}
+
+const KEYBOARD: u32 = 0x6b657962
+const PRESSED: u32 = 5
+const RELEASED: u32 = 6
+
+@c_fn("jugular_key")
+pub fn on_key(next: u64, event: u64, slot: u64) -> i32 {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        pooled() {
+            let key = HotKeyId {}
+            if Mac.event_key(event, DIRECT_OBJECT, HOT_KEY_ID, 0, 8, 0, mut key) != 0 || key.signature != SIGNATURE { return }
+            let .Some(press) = press_of(key.id, with(slot) { mut a => a.letters.clone() }) else { return }
+            let down = Mac.event_kind(event) == PRESSED
+            let meant = with(slot) { mut a => a.typed_instead(press) }
+            match meant {
+                .Type { letter } => if down { type_letter(slot, letter) }
+                .Give { input } => if down { send(slot, input) } else if input is .Tab { .. } { send(slot, .TabUp) }
+            }
+        }
+        0
+    } }
+}

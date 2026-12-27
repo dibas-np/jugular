@@ -1,0 +1,332 @@
+namespace jugular
+
+@derive(Copy, Eq)
+pub enum Kind { Choice, Switch, Number, Words }
+
+pub struct Setting {
+    pub key: str
+    pub group: str = ""
+    pub label: str
+    pub kind: Kind
+    pub usual: str
+    pub options: str = ""
+    pub titles: str = ""
+    pub hint: str = ""
+    pub unit: str = ""
+    pub zero: str = ""
+    pub low: i64 = 0
+    pub high: i64 = 0
+}
+
+pub const SETTINGS: [Setting; 28] = [
+    Setting { key: "menubar", group: "General", label: "Menu bar icon", kind: .Switch, usual: "true", hint: "Without it, open Jugular again for these settings" }
+    Setting { key: "updates", group: "General", label: "Look for updates", kind: .Switch, usual: "true", hint: "Once a day, on GitHub" }
+    Setting { key: "hover", group: "General", label: "Choose with the pointer", kind: .Switch, usual: "true" }
+    Setting { key: "windowless", group: "General", label: "Apps without a window", kind: .Switch, usual: "true" }
+    Setting { key: "letters", group: "General", label: "Letters", kind: .Choice, usual: "search", options: "search|act"
+        titles: "Search|Act on the window", hint: "Act: W closes, M minimizes, F fills, H hides, Q quits" }
+    Setting { key: "show_delay", group: "General", label: "Show after", kind: .Number, usual: "0", low: 0, high: 1000, unit: "ms", hint: "Quick taps then switch without the panel" }
+    Setting { key: "order", group: "General", label: "Order", kind: .Choice, usual: "recent", options: "recent|title|app"
+        titles: "Last used first|By title|By app" }
+    Setting { key: "hold", group: "Shortcuts", label: "Hold", kind: .Choice, usual: "option", options: "option|command|control|control+option|option+command|control+command"
+        titles: "⌥ Option|⌘ Command|⌃ Control|⌃⌥ Control-Option|⌥⌘ Option-Command|⌃⌘ Control-Command" }
+    Setting { key: "key", group: "Shortcuts", label: "Then press", kind: .Choice, usual: "tab", options: "tab|space|grave"
+        titles: "⇥ Tab|Space|` Backquote" }
+    Setting { key: "app_key", group: "Shortcuts", label: "` for the windows of one app", kind: .Switch, usual: "true" }
+    Setting { key: "screens", group: "Shortcuts", label: "Show windows from", kind: .Choice, usual: "all", options: "all|pointer"
+        titles: "All screens|The pointer’s screen" }
+    Setting { key: "minimized", group: "Shortcuts", label: "Minimized windows", kind: .Switch, usual: "true" }
+    Setting { key: "hidden", group: "Shortcuts", label: "Windows of hidden apps", kind: .Switch, usual: "true" }
+    Setting { key: "other_spaces", group: "Shortcuts", label: "Windows on other Spaces", kind: .Switch, usual: "true" }
+    Setting { key: "style", group: "Look", label: "Style", kind: .Choice, usual: "thumbnails", options: "thumbnails|icons|list"
+        titles: "Previews|App icons|List" }
+    Setting { key: "list_from", group: "Look", label: "Turn into a list at", kind: .Number, usual: "0", low: 0, high: 50, unit: "windows", zero: "Never" }
+    Setting { key: "material", group: "Look", label: "Background", kind: .Choice, usual: "glass", options: "glass|clear|frosted|solid"
+        titles: "Liquid Glass|Clear glass|Frosted|Solid" }
+    Setting { key: "theme", group: "Look", label: "Appearance", kind: .Choice, usual: "system", options: "system|light|dark"
+        titles: "Like your Mac|Light|Dark" }
+    Setting { key: "size", group: "Look", label: "Preview size", kind: .Number, usual: "170", low: 60, high: 400, unit: "pt" }
+    Setting { key: "spacing", group: "Look", label: "Spacing", kind: .Number, usual: "10", low: 4, high: 30, unit: "pt" }
+    Setting { key: "corners", group: "Look", label: "Round corners", kind: .Number, usual: "22", low: 0, high: 40, unit: "pt" }
+    Setting { key: "text", group: "Look", label: "Text size", kind: .Number, usual: "13", low: 10, high: 20, unit: "pt" }
+    Setting { key: "buttons", group: "Look", label: "Window buttons", kind: .Choice, usual: "chosen", options: "chosen|always|never"
+        titles: "On the chosen window|On every window|Never", hint: "Close, minimize, full screen and quit" }
+    Setting { key: "status", group: "Look", label: "Status icons", kind: .Switch, usual: "true", hint: "For minimized, hidden and full screen windows" }
+    Setting { key: "badges", group: "Look", label: "Unread badges", kind: .Switch, usual: "true" }
+    Setting { key: "dock", group: "General", label: "Dock previews", kind: .Switch, usual: "true" }
+    Setting { key: "dock_delay", group: "General", label: "Dock previews after", kind: .Number, usual: "250", low: 0, high: 2000, unit: "ms" }
+    Setting { key: "dock_size", group: "General", label: "Dock preview size", kind: .Number, usual: "120", low: 60, high: 300, unit: "pt" }
+]
+
+pub const SHORTCUT: [Setting; 7] = [
+    Setting { key: "hold", label: "Hold", kind: .Choice, usual: "control+option", options: "option|command|control|control+option|option+command|control+command"
+        titles: "⌥ Option|⌘ Command|⌃ Control|⌃⌥ Control-Option|⌥⌘ Option-Command|⌃⌘ Control-Command" }
+    Setting { key: "key", label: "Then press", kind: .Choice, usual: "tab", options: "tab|space|grave|a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z|0|1|2|3|4|5|6|7|8|9"
+        titles: "⇥ Tab|Space|` Backquote|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z|0|1|2|3|4|5|6|7|8|9" }
+    Setting { key: "apps", label: "Show windows of", kind: .Choice, usual: "all", options: "all|active|others", titles: "All apps|The app you are in|All other apps" }
+    Setting { key: "spaces", label: "Spaces", kind: .Choice, usual: "all", options: "all|current", titles: "All Spaces|This Space" }
+    Setting { key: "screens", label: "Screens", kind: .Choice, usual: "all", options: "all|pointer", titles: "All screens|The pointer’s screen" }
+    Setting { key: "minimized", label: "Minimized windows", kind: .Switch, usual: "true" }
+    Setting { key: "hidden", label: "Windows of hidden apps", kind: .Switch, usual: "true" }
+]
+pub const MOST_SHORTCUTS: u64 = 7
+
+pub const EXCEPTION: [Setting; 4] = [
+    Setting { key: "app", label: "App", kind: .Words, usual: "" }
+    Setting { key: "windows", label: "Its windows", kind: .Choice, usual: "show", options: "show|hide|title|none", titles: "Show windows|Hide windows|Hide by title|Hide without windows" }
+    Setting { key: "title", label: "Hide when the title has", kind: .Words, usual: "" }
+    Setting { key: "shortcuts", label: "Shortcuts in this app", kind: .Choice, usual: "on", options: "on|off|fullscreen", titles: "Shortcuts on|Shortcuts off|Off in full screen" }
+]
+
+@derive(Copy, Eq, Show)
+pub struct Mods { pub flags: u64 }
+
+const SHIFT_FLAG: u64 = 1 << 17
+const CONTROL: u64 = 1 << 18
+const OPTION: u64 = 1 << 19
+const COMMAND: u64 = 1 << 20
+
+@derive(Copy, Eq, Show) pub enum Style { Thumbnails, Icons, List }
+@derive(Copy, Eq, Show) pub enum Order { Recent, Title, App }
+@derive(Copy, Eq, Show) pub enum Material { Glass, Clear, Frosted, Solid }
+@derive(Copy, Eq, Show) pub enum Theme { System, Light, Dark }
+@derive(Copy, Eq, Show) pub enum Buttons { Chosen, Always, Never }
+
+@derive(Copy, Eq, Show) pub enum Apps { All, Active, Others }
+
+@derive(Eq)
+pub struct Shortcut {
+    pub hold: Mods
+    pub key: str
+    pub apps: Apps = .All
+    pub pointer_screen: bool = false
+    pub minimized: bool = true
+    pub hidden: bool = true
+    pub other_spaces: bool = true
+    pub windowless: bool = true
+}
+
+@derive(Copy, Eq, Show) pub enum Hide { No, All, Titled, Windowless }
+@derive(Copy, Eq, Show) pub enum Off { No, Always, Fullscreen }
+
+@derive(Eq)
+pub struct Exception {
+    pub app: str
+    pub hide: Hide = .No
+    pub title: str = ""
+    pub off: Off = .No
+}
+
+@derive(Eq)
+pub struct Config {
+    pub shortcuts: Vec<Shortcut>
+    pub exceptions: Vec<Exception>
+    pub menubar: bool
+    pub updates: bool
+    pub letters_search: bool
+    pub show_delay: u64
+    pub hover: bool
+    pub order: Order
+    pub style: Style
+    pub list_from: u64
+    pub material: Material
+    pub theme: Theme
+    pub size: f64
+    pub spacing: f64
+    pub corners: f64
+    pub text: f64
+    pub buttons: Buttons
+    pub status: bool
+    pub badges: bool
+    pub dock: bool
+    pub dock_delay: u64
+    pub dock_size: f64
+}
+
+pub struct Settings {
+    values: Map<str, str> = Map.new()
+    pub shortcuts: Vec<Map<str, str>> = []
+    pub exceptions: Vec<Map<str, str>> = []
+}
+
+fn place_of(table: [Setting], key: str) -> Option<u64> { table.find_index { s => s.key == key } }
+
+pub fn text_in(table: [Setting], values: Map<str, str>, key: str) -> str {
+    if values.get_cloned(key) is .Some(v) { return v }
+    if place_of(table, key) is .Some(i) { table[i].usual.clone() } else { "" }
+}
+
+pub fn set_in(table: [Setting], mut values: Map<str, str>, key: str, value: str) -> bool {
+    let .Some(i) = place_of(table, key) else { return false }
+    match table[i].kind {
+        .Choice => { if !table[i].options.split("|").contains(value) { return false } }
+        .Switch => { if value != "true" && value != "false" { return false } }
+        .Number => {
+            let n = std.num.parse_i64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+            if n < table[i].low || n > table[i].high { return false }
+        }
+        .Words => {}
+    }
+    values.insert(key.clone(), value.clone())
+    true
+}
+
+pub fn Settings.text(s: Settings, key: str) -> str { text_in(SETTINGS, s.values, key) }
+pub fn Settings.set(mut s: Settings, key: str, value: str) -> bool { set_in(SETTINGS, mut s.values, key, value) }
+fn Settings.on(s: Settings, key: str) -> bool { s.text(key) == "true" }
+fn Settings.number(s: Settings, key: str) -> f64 { (std.num.parse_i64(s.text(key)) ?? 0).to_f64() }
+
+fn words(value: std.json.Value) -> str {
+    match value {
+        .Bool { value } => "$value"
+        .Number { .. } => "${value.as_i64() ?? -1}"
+        _ => value.as_str() ?? "?"
+    }
+}
+
+fn read_list(table: [Setting], name: str, value: std.json.Value, most: u64, mut wrong: Vec<str>) -> Vec<Map<str, str>> {
+    let out: Vec<Map<str, str>> = []
+    let .List { items } = value else {
+        wrong.push(name.clone())
+        return out
+    }
+    for i in 0..items.len() {
+        let .Object { keys, values } = items[i] else {
+            wrong.push(name.clone())
+            continue
+        }
+        if out.len() >= most {
+            wrong.push(name.clone())
+            break
+        }
+        let one: Map<str, str> = Map.new()
+        for k in 0..keys.len() { if !set_in(table, mut one, keys[k], words(values[k])) { wrong.push("$name.${keys[k]}") } }
+        out.push(move one)
+    }
+    out
+}
+
+pub fn Settings.read(text: str) -> (Settings, Vec<str>) fails { std.json.Bad } {
+    let out = Settings {}
+    let wrong: Vec<str> = []
+    match std.json.Value.parse(text)? {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                match keys[i] {
+                    "shortcuts" => out.shortcuts = read_list(SHORTCUT, "shortcuts", values[i], MOST_SHORTCUTS, mut wrong)
+                    "exceptions" => for e in read_list(EXCEPTION, "exceptions", values[i], 1000, mut wrong) { out.exceptions.push(e.clone()) }
+                    _ => if !out.set(keys[i], words(values[i])) { wrong.push(keys[i].clone()) }
+                }
+            }
+        }
+        _ => wrong.push("everything")
+    }
+    (out, wrong)
+}
+
+pub fn exception(app: str, windows: str) -> Map<str, str> {
+    let e: Map<str, str> = Map.new()
+    e.insert("app", app.clone())
+    e.insert("windows", windows.clone())
+    e
+}
+
+fn write_in(mut out: std.bytes.Bytes, table: [Setting], values: Map<str, str>, gap: str) -> bool {
+    let any = false
+    for s in table {
+        let value = text_in(table, values, s.key)
+        if value == s.usual { continue }
+        out.push_str(if any { ",$gap" } else { gap })
+        any = true
+        std.json.push_str(mut out, s.key)
+        out.push_str(": ")
+        if s.kind is .Switch | .Number { out.push_str(value) } else { std.json.push_str(mut out, value) }
+    }
+    any
+}
+
+pub fn Settings.write(s: Settings) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let any = write_in(mut out, SETTINGS, s.values, "\n    ")
+    for name in ["shortcuts", "exceptions"] {
+        let (table, list): ([Setting], Vec<Map<str, str>>) = if name == "shortcuts" { (SHORTCUT, s.shortcuts.clone()) } else { (EXCEPTION, s.exceptions.clone()) }
+        if list.is_empty() { continue }
+        out.push_str(if any { ",\n    " } else { "\n    " })
+        any = true
+        out.push_str("\"$name\": [")
+        for i in 0..list.len() {
+            out.push_str(if i > 0 { ",\n        {" } else { "\n        {" })
+            if write_in(mut out, table, list[i], " ") { out.push_str(" ") }
+            out.push_str("}")
+        }
+        out.push_str("\n    ]")
+    }
+    out.push_str(if any { "\n}\n" } else { "}\n" })
+    out.to_str() ?? "{}\n"
+}
+
+fn Settings.all_shortcuts(s: Settings) -> Vec<Shortcut> {
+    let main = Shortcut {
+        hold: mods(s.text("hold")), key: s.text("key"), pointer_screen: s.text("screens") == "pointer"
+        minimized: s.on("minimized"), hidden: s.on("hidden"), other_spaces: s.on("other_spaces"), windowless: s.on("windowless")
+    }
+    let out = [main.clone()]
+    if s.on("app_key") && main.key != "grave" { out.push(Shortcut { key: "grave", apps: .Active, ..main.clone() }) }
+    for v in s.shortcuts {
+        out.push(Shortcut {
+            hold: mods(text_in(SHORTCUT, v, "hold")), key: text_in(SHORTCUT, v, "key")
+            apps: match text_in(SHORTCUT, v, "apps") { "active" => .Active, "others" => .Others, _ => .All }
+            other_spaces: text_in(SHORTCUT, v, "spaces") == "all", pointer_screen: text_in(SHORTCUT, v, "screens") == "pointer"
+            minimized: text_in(SHORTCUT, v, "minimized") == "true", hidden: text_in(SHORTCUT, v, "hidden") == "true", windowless: main.windowless
+        })
+    }
+    out
+}
+
+fn Settings.all_exceptions(s: Settings) -> Vec<Exception> {
+    [Exception {
+        app: text_in(EXCEPTION, e, "app").trim().ascii_lower_str(), title: text_in(EXCEPTION, e, "title").trim().ascii_lower_str()
+        hide: match text_in(EXCEPTION, e, "windows") { "hide" => .All, "title" => .Titled, "none" => .Windowless, _ => .No }
+        off: match text_in(EXCEPTION, e, "shortcuts") { "off" => .Always, "fullscreen" => .Fullscreen, _ => .No }
+    } for e in s.exceptions]
+}
+
+pub fn Settings.config(s: Settings) -> Config {
+    Config {
+        shortcuts: s.all_shortcuts()
+        exceptions: s.all_exceptions()
+        menubar: s.on("menubar")
+        updates: s.on("updates")
+        letters_search: s.text("letters") == "search"
+        show_delay: s.number("show_delay").to_u64() * 1_000_000
+        hover: s.on("hover")
+        order: match s.text("order") { "title" => .Title, "app" => .App, _ => .Recent }
+        style: match s.text("style") { "icons" => .Icons, "list" => .List, _ => .Thumbnails }
+        list_from: s.number("list_from").to_u64()
+        material: match s.text("material") { "clear" => .Clear, "frosted" => .Frosted, "solid" => .Solid, _ => .Glass }
+        theme: match s.text("theme") { "light" => .Light, "dark" => .Dark, _ => .System }
+        size: s.number("size"), spacing: s.number("spacing"), corners: s.number("corners"), text: s.number("text")
+        buttons: match s.text("buttons") { "always" => .Always, "never" => .Never, _ => .Chosen }
+        status: s.on("status"), badges: s.on("badges")
+        dock: s.on("dock")
+        dock_delay: s.number("dock_delay").to_u64() * 1_000_000
+        dock_size: s.number("dock_size")
+    }
+}
+
+fn mods(names: str) -> Mods {
+    let flags: u64 = 0
+    for name in names.split("+") { flags |= match name { "command" => COMMAND, "control" => CONTROL, _ => OPTION } }
+    Mods { flags }
+}
+
+pub fn Mods.held(m: Mods, flags: u64) -> bool { flags & m.flags == m.flags }
+
+pub fn Mods.with(m: Mods, more: u64) -> Mods { Mods { flags: m.flags | more } }
+
+pub fn Mods.carbon(m: Mods) -> u32 {
+    let out: u32 = 0
+    for (flag, bit) in [(COMMAND, 0x100u32), (SHIFT_FLAG, 0x200), (OPTION, 0x800), (CONTROL, 0x1000)] { if m.flags & flag != 0 { out |= bit } }
+    out
+}

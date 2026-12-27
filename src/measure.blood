@@ -1,0 +1,95 @@
+namespace jugular
+
+const ROUNDS: u64 = 30
+const PICTURE_ROUNDS: u64 = 5
+const REST: f64 = 0.8
+
+fn bench() -> u8 needs { All } {
+    let app = Mac.shared_app(Mac.ns_application())
+    let _ = Mac.set_policy(app, NO_DOCK_ICON)
+    let slot = build(Mac.pid())
+    if load(settings_file()).0 is .Some(s) { with(slot) { mut a => a.config = s.config() } }
+    dress(slot)
+    let cold = std.perf.now_ns()
+    look(slot, [])
+    say("first look at all windows\t${ms(std.perf.now_ns() - cold)} ms, once at the start")
+    let (area, scale) = pointer_screen(true)
+    let (looks, plans, keys, places, numbers): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [], [])
+    let windows = with(slot) { mut a =>
+        a.screen = area
+        a.scale = scale
+        a.choose()
+        a.wins.len()
+    }
+    pictures(slot)
+    for _ in 0..ROUNDS {
+        pooled() {
+            with_ns("kCFRunLoopDefaultMode") { mode => { let _ = Mac.loop_run(mode, REST, false) } }
+            let t0 = std.perf.now_ns()
+            look(slot, [])
+            let t1 = std.perf.now_ns()
+            with(slot) { mut a => a.choose() }
+            let t2 = std.perf.now_ns()
+            let got = register(open_keys(layout_letters(), Mods { flags: OPTION | CONTROL }, true))
+            let t3 = std.perf.now_ns()
+            place(slot)
+            let t4 = std.perf.now_ns()
+            read_unread(slot)
+            let t5 = std.perf.now_ns()
+            for k in got { if k.0 != 0 { let _ = Mac.key_unregister(k.0) } }
+            looks.push(t1 - t0)
+            plans.push(t2 - t1)
+            keys.push(t3 - t2)
+            places.push(t4 - t3)
+            numbers.push(t5 - t4)
+        }
+    }
+    say("$windows windows, $ROUNDS rounds\tmedian\tslowest")
+    report("find the windows", looks)
+    report("filter, sort and lay out", plans)
+    report("take the keys", keys)
+    report("place and draw the panel", places)
+    report("read the numbers in the Dock, after the panel shows", numbers)
+    0
+}
+
+fn pictures(slot: u64) needs { All } {
+    if !Mac.may_capture() { return say("pictures\tno permission") }
+    let (firsts, alls): (Vec<u64>, Vec<u64>) = ([], [])
+    for _ in 0..PICTURE_ROUNDS {
+        let old = with(slot) { mut a =>
+            let ids = [id for id in a.shots.keys_view()]
+            let old: Vec<Ref> = []
+            for id in ids { if a.shots.remove(id) is .Some(s) { old.push(s) } }
+            a.switcher.begin(a.wins.len(), 0, false, 0, 0)
+            old
+        }
+        for o in old { Mac.release(o) }
+        let start = std.perf.now_ns()
+        find_sources(slot)
+        let first: u64 = 0
+        while std.perf.now_ns() - start < 5_000_000_000 {
+            pooled() { with_ns("kCFRunLoopDefaultMode") { mode => { let _ = Mac.loop_run(mode, 0.002, true) } } }
+            let (done, left) = with(slot) { mut a => (a.shots.len(), !a.wanted.is_empty() || a.busy > 0) }
+            if done > 0 && first == 0 { first = std.perf.now_ns() - start }
+            if !left { break }
+        }
+        firsts.push(first)
+        alls.push(std.perf.now_ns() - start)
+        close(slot)
+    }
+    report("first picture", firsts)
+    report("all pictures", alls)
+}
+
+fn ms(ns: u64) -> str {
+    let hundredths = (ns + 5_000) / 10_000
+    "${hundredths / 100}.${if hundredths % 100 < 10 { "0" } else { "" }}${hundredths % 100}"
+}
+
+fn report(name: str, times: Vec<u64>) needs { std.sys.Stdio } {
+    let t = times.clone()
+    t.sort()
+    if t.is_empty() { return }
+    say("$name\t${ms(t[t.len() / 2])} ms\t${ms(t[t.len() - 1])} ms")
+}

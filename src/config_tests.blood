@@ -1,0 +1,96 @@
+namespace jugular
+
+fn config_of(text: str) -> Config fails { std.json.Bad } { Settings.read(text)?.0.config() }
+
+test "every setting of the table takes its own usual value, and keys are not repeated" {
+    let s = Settings {}
+    for i in 0..SETTINGS.len {
+        assert s.set(SETTINGS[i].key, SETTINGS[i].usual)
+        assert place_of(SETTINGS, SETTINGS[i].key) == .Some(i)
+    }
+    assert s.write() == "{}\n"
+}
+
+test "every option of every choice changes the settings in use" {
+    for i in 0..SETTINGS.len {
+        if !(SETTINGS[i].kind is .Choice) { continue }
+        let seen: Vec<Config> = []
+        for option in SETTINGS[i].options.split("|") {
+            let s = Settings {}
+            assert s.set(SETTINGS[i].key, option)
+            let c = s.config()
+            assert !seen.contains(c)
+            seen.push(move c)
+        }
+    }
+}
+
+test "every switch, number and word changes the settings in use" {
+    let usual = Settings {}.config()
+    for i in 0..SETTINGS.len {
+        let value = match SETTINGS[i].kind {
+            .Switch => if SETTINGS[i].usual == "true" { "false" } else { "true" }
+            .Number => "${if SETTINGS[i].usual == "${SETTINGS[i].high}" { SETTINGS[i].low } else { SETTINGS[i].high }}"
+            .Words => "Finder"
+            .Choice => continue
+        }
+        let s = Settings {}
+        assert s.set(SETTINGS[i].key, value)
+        assert s.config() != usual
+    }
+}
+
+test "a wrong value is named and the others still count" {
+    let (s, wrong) = Settings.read(r#"{"size": 9000, "style": "list", "banana": 1, "dock": "maybe", "text": 15, "spacing": 9.5}"#)?
+    assert wrong == ["size", "banana", "dock", "spacing"]
+    let c = s.config()
+    assert c.size == 170.0 && c.style == .List && c.dock && c.text == 15.0
+}
+
+test "what is written reads back the same" {
+    let s = Settings {}
+    for (key, value) in [("hold", "control+option"), ("size", "240"), ("minimized", "false"), ("menubar", "false")] { assert s.set(key, value) }
+    s.add_shortcut()
+    s.add_shortcut()
+    assert set_in(SHORTCUT, mut s.shortcuts[1], "apps", "others")
+    s.exceptions.push(exception("The \"Odd\" App", "title"))
+    assert set_in(EXCEPTION, mut s.exceptions[0], "title", "draft, \\ old")
+    let (back, wrong) = Settings.read(s.write())?
+    assert wrong.is_empty() && back.config() == s.config() && back.write() == s.write()
+    let c = back.config()
+    assert c.shortcuts.len() == 4 && c.shortcuts[3].apps is .Others && c.exceptions[0].title == "draft, \\ old"
+}
+
+test "a file that is not JSON is refused" {
+    let refused = try { let _ = Settings.read("{\"hold\":")?; false } catch { std.json.Bad { .. } => true }
+    assert refused
+    assert Settings.read("[]")?.1 == ["everything"]
+}
+
+test "each key has the flag and the Carbon bit of macOS" {
+    assert config_of("{}")?.shortcuts[0].hold == Mods { flags: 1 << 19 }
+    let both = config_of(r#"{"hold": "control+command"}"#)?.shortcuts[0].hold
+    assert both.flags == 1 << 18 | 1 << 20 && both.carbon() == 0x1100
+    assert both.held(both.flags | 1 << 17) && !both.held(1 << 20)
+    assert Mods { flags: OPTION }.with(COMMAND | SHIFT_FLAG).carbon() == 0xb00
+}
+
+test "what is wrong in a list is named and the rest of it counts" {
+    let (s, wrong) = Settings.read(r#"{"shortcuts": [{"key": "j", "apps": "none"}, 7], "exceptions": {"app": "X"}}"#)?
+    assert wrong == ["shortcuts.apps", "shortcuts", "exceptions"]
+    assert s.shortcuts.len() == 1 && s.config().shortcuts[2].key == "j" && s.config().shortcuts[2].apps is .All
+    let many = "{\"shortcuts\": [${std.text.join(["{}" for _ in 0..30u64], ",")}]}"
+    assert (Settings.read(many)?.0).shortcuts.len() == MOST_SHORTCUTS
+}
+
+test "added shortcuts have keys of their own" {
+    let s = Settings {}
+    for _ in 0..MOST_SHORTCUTS { s.add_shortcut() }
+    let all = s.config().shortcuts
+    assert all.len() == MOST_SHORTCUTS + 2
+    for i in 0..all.len() { for j in 0..i { assert all[i].hold != all[j].hold || all[i].key != all[j].key } }
+}
+
+test "the glyphs of a shortcut" {
+    assert glyphs(with_setting("hold", "control+option").shortcuts[0]) == "⌃⌥ ⇥" && Mods { flags: OPTION | COMMAND }.glyphs() == "⌥⌘"
+}

@@ -1,0 +1,185 @@
+namespace jugular
+
+@derive(Copy, Eq, Show)
+pub struct Tile { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub fn Tile.has(t: Tile, x: f64, y: f64) -> bool { x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h }
+
+@derive(Copy)
+pub struct Look {
+    pub style: Style = .Thumbnails
+    pub size: f64 = 170.0
+    pub pad: f64 = 10.0
+    pub text: f64 = 13.0
+    pub header: f64 = 0.0
+}
+
+pub struct Layout {
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    pub look: Look = Look {}
+    pub tiles: Vec<Tile> = []
+}
+
+pub const HEADER: f64 = 34.0
+const SMALLEST: f64 = 50.0
+const STEP: f64 = 10.0
+const NARROWEST: f64 = 0.75
+pub const WIDEST: f64 = 2.2
+const MIN_PANEL: f64 = 260.0
+const LIST_WIDTH: f64 = 420.0
+
+pub fn Look.caption(l: Look) -> f64 { l.text + 15.0 }
+pub fn Look.badge(l: Look) -> f64 { l.text + 7.0 }
+pub fn Look.margin(l: Look) -> f64 { l.pad + 8.0 }
+
+pub fn arrange(aspects: [f64], look: Look, max_w: f64, max_h: f64) -> Layout {
+    if look.style is .List { return columns(aspects.len(), look, max_w, max_h) }
+    let l = look
+    while l.size > SMALLEST {
+        let out = rows(aspects, l, max_w, max_h)
+        if out.tiles.len() == aspects.len() { return out }
+        l.size -= STEP
+    }
+    rows(aspects, l, max_w, max_h)
+}
+
+fn empty(look: Look) -> Layout {
+    let m = look.margin()
+    Layout { look, w: MIN_PANEL, h: m * 2.0 + look.header, tiles: [] }
+}
+
+fn rows(aspects: [f64], look: Look, max_w: f64, max_h: f64) -> Layout {
+    let out = empty(look)
+    let m = look.margin()
+    let h = look.size + look.caption() + look.pad * 2.0
+    let (x, y): (f64, f64) = (m, m + look.header)
+    let start: u64 = 0
+    let ends: Vec<(u64, u64)> = []
+    for i in 0..aspects.len() {
+        let shape = if look.style is .Icons { 1.3 } else { std.num.clamp(aspects[i], NARROWEST, WIDEST) }
+        let w = look.size * shape + look.pad * 2.0
+        if x + w + m > max_w && i > start {
+            ends.push((start, i))
+            start = i
+            x = m
+            y += h
+        }
+        if x + w + m > max_w || y + h + m > max_h { break }
+        out.tiles.push(Tile { x, y, w, h })
+        x += w
+        out.w = std.num.max(out.w, x + m)
+        out.h = y + h + m
+    }
+    if out.tiles.len() > start { ends.push((start, out.tiles.len())) }
+    for (a, b) in ends {
+        let last = out.tiles[b - 1]
+        let shift = (out.w - m - (last.x + last.w)) / 2.0
+        for i in a..b { out.tiles[i].x += shift }
+    }
+    out
+}
+
+fn columns(n: u64, look: Look, max_w: f64, max_h: f64) -> Layout {
+    let out = empty(look)
+    let m = look.margin()
+    let h = look.caption() + 6.0
+    let w = std.num.min(LIST_WIDTH, max_w - m * 2.0)
+    let per = std.num.max(((max_h - m * 2.0 - look.header) / h).to_u64(), 0)
+    if per == 0 || w < SMALLEST { return out }
+    for i in 0..n {
+        let x = m + (i / per).to_f64() * w
+        if x + w + m > max_w { break }
+        let y = m + look.header + (i % per).to_f64() * h
+        out.tiles.push(Tile { x, y, w, h })
+        out.w = std.num.max(out.w, x + w + m)
+        out.h = std.num.max(out.h, y + h + m)
+    }
+    out
+}
+
+pub fn Layout.hit(l: Layout, x: f64, y: f64) -> Option<u64> { l.tiles.view_of().find_index { t => t.has(x, y) } }
+
+pub fn Layout.vertical(l: Layout, at: u64, down: bool) -> u64 {
+    let from = l.tiles[at]
+    let row = target_row(l, from.y, down)
+    let best = at
+    let gap: f64 = 1.0e9
+    for i in 0..l.tiles.len() {
+        let t = l.tiles[i]
+        let d = ((t.x + t.w / 2.0) - (from.x + from.w / 2.0)).abs()
+        if (t.y - row).abs() < 0.5 && d < gap {
+            best = i
+            gap = d
+        }
+    }
+    best
+}
+
+fn target_row(l: Layout, y: f64, down: bool) -> f64 {
+    let (top, bottom, h) = (l.tiles[0].y, l.tiles[0].y, l.tiles[0].h)
+    for t in l.tiles { bottom = std.num.max(bottom, t.y) }
+    if down { if y + 0.5 >= bottom { top } else { y + h } } else if y - 0.5 <= top { bottom } else { y - h }
+}
+
+pub fn fit(aspect: f64, w: f64, h: f64) -> (f64, f64) { if aspect * h > w { (w, w / aspect) } else { (aspect * h, h) } }
+
+@derive(Copy, Eq, Show)
+pub enum Deed { Close, Minimize, Zoom, Quit, Hide }
+
+pub const BUTTONS: [Deed; 4] = [.Close, .Minimize, .Zoom, .Quit]
+pub const BUTTON: f64 = 14.0
+const BUTTON_GAP: f64 = 6.0
+
+pub fn buttons_width() -> f64 { BUTTONS.len.to_f64() * (BUTTON + BUTTON_GAP) }
+
+const ROOMY: f64 = 210.0
+
+pub fn Look.on_picture(l: Look, t: Tile) -> bool { !(l.style is .List) && t.w < ROOMY }
+
+pub fn Look.button(l: Look, t: Tile, i: u64) -> Tile {
+    let line = if l.style is .List { t.h } else { l.caption() - 6.0 }
+    let top = if l.style is .List { t.y } else { t.y + l.pad + (if l.on_picture(t) { l.caption() } else { 0.0 }) }
+    let right = t.x + t.w - (if l.style is .List { 10.0 } else { l.pad })
+    Tile { x: right - (BUTTONS.len - i).to_f64() * (BUTTON + BUTTON_GAP) + BUTTON_GAP, y: top + (line - BUTTON) / 2.0, w: BUTTON, h: BUTTON }
+}
+
+pub fn Layout.button_at(l: Layout, x: f64, y: f64) -> Option<(u64, Deed)> {
+    let .Some(at) = l.hit(x, y) else { return .None }
+    for i in 0..BUTTONS.len {
+        let b = l.look.button(l.tiles[at], i)
+        let half = BUTTON_GAP / 2.0
+        if (Tile { x: b.x - half, y: b.y - half * 2.0, w: b.w + half * 2.0, h: b.h + half * 4.0 }).has(x, y) { return .Some((at, BUTTONS[i])) }
+    }
+    .None
+}
+
+pub fn heads_for(from: (f64, f64), to: (f64, f64), t: Tile) -> bool {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1)
+    if dx.abs() + dy.abs() < 1.0 { return false }
+    let (first, last): (f64, f64) = (0.0, 1.0e9)
+    for (at, d, low, high) in [(to.0, dx, t.x, t.x + t.w), (to.1, dy, t.y, t.y + t.h)] {
+        if d.abs() < 0.01 {
+            if at < low || at > high { return false }
+        } else {
+            let (a, b) = ((low - at) / d, (high - at) / d)
+            first = std.num.max(first, std.num.min(a, b))
+            last = std.num.min(last, std.num.max(a, b))
+        }
+    }
+    first <= last
+}
+
+pub fn Tile.grown(t: Tile, by: f64) -> Tile { Tile { x: t.x - by, y: t.y - by, w: t.w + by * 2.0, h: t.h + by * 2.0 } }
+
+const DOCK_GAP: f64 = 6.0
+
+pub fn beside(icon: Tile, screen: Tile, w: f64, h: f64) -> (f64, f64) {
+    let (cx, cy) = (icon.x + icon.w / 2.0, icon.y + icon.h / 2.0)
+    let (left, right, bottom) = (cx - screen.x, screen.x + screen.w - cx, screen.y + screen.h - cy)
+    let (x, y) = if bottom <= left && bottom <= right { (cx - w / 2.0, icon.y - DOCK_GAP - h) }
+        else if left <= right { (icon.x + icon.w + DOCK_GAP, cy - h / 2.0) }
+        else { (icon.x - DOCK_GAP - w, cy - h / 2.0) }
+    let (most_x, most_y) = (std.num.max(screen.x + screen.w - w, screen.x), std.num.max(screen.y + screen.h - h, screen.y))
+    (std.num.clamp(x, screen.x, most_x), std.num.clamp(y, screen.y, most_y))
+}

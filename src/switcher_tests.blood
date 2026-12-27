@@ -1,0 +1,126 @@
+namespace jugular
+
+const MS: u64 = 1_000_000
+
+fn opened(count: u64, back: bool) -> Switcher {
+    let s = Switcher {}
+    assert_open(s.take(.Tab { back, which: 0 }, Layout {}, 0), back)
+    s.begin(count, if back { std.num.max(count, 1) - 1 } else if count > 1 { 1 } else { 0 }, back, 0, 90 * MS)
+    s
+}
+
+fn assert_open(got: Action, back: bool) { assert got == .Open { back, which: 0 } }
+
+test "a quick tap goes to the previous window without showing the panel" {
+    let s = opened(4, false)
+    assert s.take(.Tick { held: true }, Layout {}, 20 * MS) == .Nothing
+    assert s.take(.Tick { held: false }, Layout {}, 40 * MS) == .Focus { at: 1 }
+    assert s.phase == .Idle
+}
+
+test "holding shows the panel once" {
+    let s = opened(4, false)
+    assert s.take(.Tick { held: true }, Layout {}, 95 * MS) == .Show
+    assert s.take(.Tick { held: true }, Layout {}, 100 * MS) == .Nothing
+}
+
+test "each press goes one further and wraps, backwards too" {
+    let s = opened(3, false)
+    let _ = s.take(.Tick { held: true }, Layout {}, 95 * MS)
+    assert s.take(.Tab { back: false, which: 0 }, Layout {}, 100 * MS) == .Redraw
+    assert s.at == 2
+    let _ = s.take(.Tab { back: false, which: 0 }, Layout {}, 200 * MS)
+    assert s.at == 0
+    let _ = s.take(.Tab { back: true, which: 0 }, Layout {}, 300 * MS)
+    assert s.at == 2
+    assert opened(3, true).at == 2
+}
+
+test "Escape leaves everything as it was" {
+    let s = opened(3, false)
+    assert s.take(.Escape, Layout {}, 100 * MS) == .Close
+    assert s.take(.Tick { held: false }, Layout {}, 110 * MS) == .Nothing
+}
+
+test "no windows and one window are fine" {
+    let none = opened(0, false)
+    for i in [Input.Tab { back: false, which: 0 }, .Left, .Up, .Hover { at: 0 }, .Click { at: 0 }] { assert none.take(i, Layout {}, 1) == .Nothing }
+    assert none.take(.Tick { held: false }, Layout {}, 1) == .Close
+    let one = opened(1, false)
+    let _ = one.take(.Tab { back: false, which: 0 }, Layout {}, 1)
+    assert one.take(.Tick { held: false }, Layout {}, 1) == .Focus { at: 0 }
+}
+
+test "a choice while the panel waits unseen shows when it comes up" {
+    let s = opened(4, false)
+    assert s.take(.Tab { back: false, which: 0 }, Layout {}, 50 * MS) == .Redraw && s.at == 2
+    assert s.take(.Tick { held: true }, Layout {}, 95 * MS) == .Show
+}
+
+test "the pointer selects and clicks" {
+    let s = opened(3, false)
+    let _ = s.take(.Tick { held: true }, Layout {}, 95 * MS)
+    assert s.take(.Hover { at: 1 }, Layout {}, 100 * MS) == .Nothing
+    assert s.take(.Hover { at: 2 }, Layout {}, 100 * MS) == .Redraw
+    assert s.take(.Click { at: 0 }, Layout {}, 100 * MS) == .Focus { at: 0 }
+}
+
+test "a held key repeats, stops at the end, and stops when it comes up" {
+    let s = opened(4, false)
+    let now: u64 = 0
+    while now < 2000 * MS {
+        let _ = s.take(.Tick { held: true }, Layout {}, now)
+        now += 8 * MS
+    }
+    assert s.at == 3
+    let t = opened(9, false)
+    let _ = t.take(.TabUp, Layout {}, 50 * MS)
+    let _ = t.take(.Tick { held: true }, Layout {}, 5000 * MS)
+    let _ = t.take(.Tick { held: true }, Layout {}, 6000 * MS)
+    assert t.at == 1
+}
+
+test "nothing happens while the switcher is closed" {
+    let s = Switcher {}
+    for i in [Input.TabUp, .Enter, .Escape, .Down, .Click { at: 0 }, .Tick { held: true }] { assert s.take(i, Layout {}, 1) == .Nothing }
+}
+
+test "a preview beside the Dock never switches by itself" {
+    let s = Switcher {}
+    s.preview(3)
+    for t in 0..5u64 { assert s.take(.Tick { held: false }, Layout {}, t * 1000 * MS) == .Nothing }
+    assert s.take(.Enter, Layout {}, 1) == .Close
+    s.preview(3)
+    assert s.take(.Key { deed: .Close }, Layout {}, 1) == .Nothing
+    assert s.take(.Hover { at: 2 }, Layout {}, 1) == .Redraw
+    assert s.take(.Click { at: 2 }, Layout {}, 1) == .Focus { at: 2 }
+}
+
+test "the shortcut takes over from a preview" {
+    let s = Switcher {}
+    s.preview(3)
+    assert s.take(.Tab { back: true, which: 1 }, Layout {}, 1) == .Open { back: true, which: 1 }
+}
+
+test "deeds name their window and leave the panel open" {
+    let s = opened(3, false)
+    assert s.take(.Key { deed: .Minimize }, Layout {}, 1) == .Do { at: 1, deed: .Minimize }
+    assert s.take(.Button { at: 2, deed: .Close }, Layout {}, 1) == .Do { at: 2, deed: .Close }
+    assert s.take(.Button { at: 3, deed: .Close }, Layout {}, 1) == .Nothing
+    assert !(s.phase is .Idle)
+}
+
+test "when the list changes the choice follows its window, or stays near" {
+    let s = opened(4, false)
+    s.recount(3, .Some(0))
+    assert s.at == 0 && s.count == 3
+    s.at = 2
+    s.recount(2, .None)
+    assert s.at == 1
+    s.recount(0, .None)
+    assert s.take(.Enter, Layout {}, 1) == .Close
+    let d = Switcher {}
+    d.preview(3)
+    d.recount(2, .None)
+    assert d.at == 2
+}

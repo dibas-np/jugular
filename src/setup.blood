@@ -1,0 +1,527 @@
+namespace jugular
+
+const SETUP_W: f64 = 440.0
+const SETUP_H: f64 = 400.0
+
+@derive(Copy, Eq, Show) pub enum Page { Permissions, Shortcut }
+
+@derive(Copy, Eq, Show)
+pub enum Access {
+    Missing
+    Asked
+    Allowed
+}
+
+@derive(Copy, Eq, Show)
+pub struct Scene {
+    pub page: Page = .Permissions
+    pub switching: Access = .Missing
+    pub pictures: Access = .Missing
+    pub blind: bool = false
+    pub hold: Mods = Mods { flags: OPTION }
+    pub key: u32 = KEY_TAB
+    pub held: bool = false
+    pub pressed: bool = false
+    pub tried: bool = false
+    pub login: i64 = 0
+    pub menubar: bool = true
+}
+
+pub struct Setup {
+    window: Option<Ref> = .None
+    stage: Option<Ref> = .None
+    timer: Option<Ref> = .None
+    coach: Option<Ref> = .None
+    card: Option<(Ref, Ref)> = .None
+    asked: Option<Permission> = .None
+    moment: Moment = .List
+    page: Page = .Permissions
+    tried: bool = false
+    shown: Option<Scene> = .None
+    login: i64 = 0
+    leaving: u64 = 0
+    due: u64 = 0
+}
+
+@derive(Copy, Eq, Show) pub enum Permission { Switching, Pictures }
+
+fn first_page(reached: i64, trusted: bool, has_settings: bool) -> Option<Page> {
+    if !trusted { return .Some(.Permissions) }
+    if reached >= 3 || (reached == 0 && has_settings) { return .None }
+    .Some(.Shortcut)
+}
+
+fn access(asked: Option<Permission>, p: Permission, now: bool) -> Access {
+    if now { .Allowed } else if asked == .Some(p) { .Asked } else { .Missing }
+}
+
+fn Scene.may_go_on(s: Scene) -> bool { !(s.page is .Permissions) || s.switching is .Allowed || (s.blind && s.switching is .Asked) }
+
+fn at_least(version: str, major: i64, minor: i64) -> bool {
+    let numbers: Vec<i64> = []
+    for word in version.split(" ") {
+        if !numbers.is_empty() { break }
+        for part in word.split(".") {
+            let n = std.num.parse_i64(part) ?? -1
+            if n >= 0 { numbers.push(n) }
+        }
+    }
+    if numbers.is_empty() { return false }
+    let second = if numbers.len() > 1 { numbers[1] } else { 0 }
+    numbers[0] > major || (numbers[0] == major && second >= minor)
+}
+
+/// What the user does in System Settings now. Each of its sheets is a window of its own, and so is the one to
+/// choose a file, on a layer above.
+@derive(Copy, Eq, Show) pub enum Moment { List, Files, Sheet }
+
+fn moment(layers: Vec<i64>) -> Moment {
+    if layers.contains(FILE_WINDOW) { return .Files }
+    let plain: u64 = 0
+    for l in layers { if l == 0 { plain += 1 } }
+    if plain > 1 { .Sheet } else { .List }
+}
+const FILE_WINDOW: i64 = 8
+
+/// macOS 27.3 has its own list for apps that control others. That list takes nothing that one drags there, but the
+/// window to choose a file does.
+fn has_own_list(p: Permission, version: str) -> bool { p is .Switching && at_least(version, 27, 3) }
+
+fn takes_drops(p: Permission, version: str, m: Moment) -> bool { m is .Files || (m is .List && !has_own_list(p, version)) }
+
+fn advice(p: Permission, version: str, m: Moment) -> (str, str) {
+    let own_list = has_own_list(p, version)
+    match m {
+        .Files => ("Drag Jugular into this window", "Then click Open")
+        .Sheet => if own_list { ("Click “Override System Protections”", "Then OK on each point, Allow, and your password") } else { ("Confirm it here", "macOS may ask for your password") }
+        .List => if own_list { ("Click + under the list", "A window opens. Drag Jugular into it") }
+            else if p is .Switching { ("Drag Jugular into the list", "Or switch it on, if it is there") }
+            else { ("Drag Jugular into the first list", "Or switch it on, if it is there. If macOS offers “Quit & Reopen”, choose it") }
+    }
+}
+
+fn macos() -> str needs { Mac } { string(.Some(Mac.system_version(Mac.process_info(Mac.ns_process())))) }
+
+fn allows(service: str) -> Option<bool> needs { Private } {
+    let f = private(c"TCCAccessPreflight")
+    if f == 0 { .None } else { .Some(with_ns(service) { s => SkyLight.allowed(f, s, 0) == 0 }) }
+}
+
+fn progress() -> i64 needs { Mac } { remembered("setup") }
+fn save_progress(n: i64) needs { Mac } { if n > progress() { remember_number("setup", n) } }
+
+fn set_up(slot: u64) -> bool needs { All } {
+    let page = first_page(progress(), Mac.trusted(), with(slot) { mut a => a.read_at.is_some() })
+    let .Some(p) = page else {
+        save_progress(3)
+        return false
+    }
+    open_setup(slot, with(slot) { mut a => if a.setup.window.is_some() { a.setup.page } else { p } })
+    true
+}
+
+fn open_setup(slot: u64, page: Page) needs { All } {
+    let app = Mac.shared_app(Mac.ns_application())
+    let _ = Mac.set_policy(app, DOCK_ICON)
+    let old = with(slot) { mut a =>
+        a.setup.page = page
+        a.setup.tried = false
+        a.setup.shown = .None
+        a.setup.window
+    }
+    let window = if old is .Some(w) { w } else {
+        let (w, content) = open_window("Set Up Jugular", SETUP_W, SETUP_H)
+        with(slot) { mut a =>
+            a.setup.window = .Some(w)
+            a.setup.stage = .Some(content)
+        }
+        w
+    }
+    if with(slot, { mut a => a.setup.timer.is_none() }) {
+        let timer = Mac.timer(Mac.ns_timer(), 0.05, with(slot) { mut a => a.view }, Mac.selector(c"setupTick:"), .None, true)
+        with(slot) { mut a => a.setup.timer = .Some(timer) }
+    }
+    update_setup(slot)
+    Mac.activate(app, true)
+    Mac.present(window, .None)
+}
+
+@c_fn("jugular_setup_tick")
+pub fn on_setup_tick(view: Ref, cmd: objc.ObjcSel, timer: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        let now = std.perf.now_ns()
+        if slot == 0 { return }
+        let (due, shortcut) = with(slot) { mut a =>
+            let (due, shortcut) = (now >= a.setup.due, a.setup.page is .Shortcut)
+            if due { a.setup.due = now + (if shortcut { 1_000_000_000 } else { 150_000_000 }) }
+            (due, shortcut)
+        }
+        if due || shortcut {
+            pooled() {
+                if due && shortcut { look_at_login(slot) }
+                update_setup(slot)
+            }
+        }
+    } }
+}
+
+fn look_at_login(slot: u64) needs { Mac } {
+    let status = Mac.login_status(Mac.login_item(Mac.sm_service()))
+    with(slot) { mut a => a.setup.login = status }
+}
+
+fn update_setup(slot: u64) needs { All } {
+    let (setup, hold, key) = with(slot) { mut a => (a.setup.clone(), a.config.shortcuts[0].hold, code_of(a.config.shortcuts[0].key, []) ?? KEY_TAB) }
+    let (.Some(window), .Some(content)) = (setup.window, setup.stage) else { return }
+    let was = setup.shown
+    if was is .Some(_) && !Mac.visible(window) { return if !Mac.app_hidden(Mac.shared_app(Mac.ns_application())) { leave_setup(slot) } }
+    let permissions = setup.page is .Permissions
+    let switching: Option<bool> = if Mac.trusted() { .Some(true) } else { allows("kTCCServiceAccessibility") }
+    let scene = Scene {
+        page: setup.page, hold, key, blind: switching is .None, tried: setup.tried, menubar: with(slot) { mut a => a.config.menubar }
+        switching: access(setup.asked, .Switching, switching == .Some(true))
+        pictures: if permissions { access(setup.asked, .Pictures, Mac.may_capture() || allows("kTCCServiceScreenCapture") == .Some(true)) } else { .Missing }
+        held: setup.page is .Shortcut && hold.held(Mac.flags(SESSION))
+        pressed: setup.page is .Shortcut && Mac.key_down(SESSION, key.to_u16())
+        login: setup.login
+    }
+    move_coach(slot, scene)
+    if was == .Some(scene) { return }
+    Mac.set_level(window, if setup.page is .Shortcut { FLOATING_LEVEL } else { NORMAL_LEVEL })
+    clear(content)
+    let target = with(slot) { mut a =>
+        a.setup.shown = .Some(scene)
+        a.view
+    }
+    draw_scene(content, scene, was, target)
+}
+
+fn draw_scene(content: Ref, s: Scene, was: Option<Scene>, target: Ref) needs { Mac, Ours } {
+    let page = stage(rect(0.0, 0.0, SETUP_W, SETUP_H - 80.0))
+    Mac.set_layered(page, true)
+    let (first, second) = if was is .Some(w) { (w.switching != s.switching, w.pictures != s.pictures) } else { (false, false) }
+    match s.page {
+        .Permissions => draw_permissions(page, s, first, second, target)
+        .Shortcut => draw_shortcut(page, s, target)
+    }
+    adopt(content, page)
+    let b = push(content, if s.page is .Permissions { "Continue" } else { "Done" }, rect((SETUP_W - 160.0) / 2.0, SETUP_H - 64.0, 160.0, 40.0), target, c"setup:", GO_ON, true)
+    Mac.set_enabled(b, s.may_go_on())
+    if was is .Some(w) && w.page != s.page { rise(page) }
+}
+
+const GO_ON: i64 = 1
+const ALLOW_SWITCHING: i64 = 2
+const ALLOW_PICTURES: i64 = 3
+const TAKE: i64 = 4
+const LOGIN: i64 = 5
+const MENUBAR: i64 = 6
+
+fn heading(page: Ref, title: str) needs { Mac } {
+    let _ = line(page, title, rect(20.0, 148.0, SETUP_W - 40.0, 32.0), 24.0, BOLD, Mac.label_color(Mac.ns_color()), CENTRE)
+}
+
+fn draw_permissions(page: Ref, s: Scene, first: bool, second: bool, target: Ref) needs { Mac } {
+    app_icon(page, rect((SETUP_W - 96.0) / 2.0, 44.0, 96.0, 96.0))
+    heading(page, "Welcome to Jugular")
+    let _ = line(page, "macOS needs your OK first.", rect(20.0, 182.0, SETUP_W - 40.0, 18.0), 13.0, REGULAR, Mac.dim_color(Mac.ns_color()), CENTRE)
+    permission_row(page, 224.0, "Switch windows", s.switching, first, target, ALLOW_SWITCHING)
+    permission_row(page, 260.0, "Show previews (optional)", s.pictures, second, target, ALLOW_PICTURES)
+}
+
+fn permission_row(page: Ref, y: f64, title: str, a: Access, fresh: bool, target: Ref, tag: i64) needs { Mac } {
+    let colors = Mac.ns_color()
+    let _ = line(page, title, rect(80.0, y + 7.0, 170.0, 18.0), 13.0, REGULAR, Mac.label_color(colors), LEFT)
+    if a is .Allowed {
+        let check = symbol_view(page, "checkmark.circle.fill", rect(334.0, y + 6.0, 20.0, 20.0), 16.0, Mac.green(colors))
+        if check is .Some(c) {
+            with_ns("Allowed") { t => Mac.set_spoken(c, t) }
+            if fresh && !still() { Mac.play(c, Mac.effect(Mac.ns_bounce())) }
+        }
+        return
+    }
+    let b = push(page, if a is .Asked { "Open Again" } else { "Allow" }, rect(260.0, y, 100.0, 32.0), target, c"setup:", tag, false)
+    with_ns("Allow: $title") { t => Mac.set_spoken(b, t) }
+}
+
+fn draw_shortcut(page: Ref, s: Scene, target: Ref) needs { Mac, Ours } {
+    let side: f64 = 64.0
+    let x = SETUP_W / 2.0
+    let (hold, key) = (s.hold.glyphs(), match s.key { KEY_SPACE => "␣", GRAVE => "`", _ => "⇥" })
+    keycap(page, hold, x - side - 6.0, 60.0, side, s.held)
+    keycap(page, key, x + 6.0, 60.0, side, s.pressed)
+    heading(page, if s.tried { "That’s it" } else { "Hold $hold, press $key" })
+    if lends_keys() {
+        let pick = segments("Shortcut", ["⌥ ⇥", "⌘ ⇥"], 72.0, 192.0, SETUP_W, target, c"setup:", TAKE)
+        Mac.choose_segment(pick, if s.key != KEY_TAB { NO_SEGMENT } else if s.hold.flags == COMMAND { 1 } else if s.hold.flags == OPTION { 0 } else { NO_SEGMENT })
+        adopt(page, pick)
+    }
+    let _ = check(page, login_title(s.login), 148.0, 240.0, s.login == OPENS_AT_LOGIN, target, c"setup:", LOGIN)
+    let _ = check(page, "Menu bar icon", 148.0, 266.0, s.menubar, target, c"setup:", MENUBAR)
+}
+
+fn login_title(status: i64) -> str { if status == NEEDS_APPROVAL { "Open at login (allow it in Login Items)" } else { "Open at login" } }
+
+@c_fn("jugular_setup")
+pub fn on_setup(view: Ref, cmd: objc.ObjcSel, control: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        if slot == 0 { return }
+        match Mac.tag(control) {
+            GO_ON => go_on(slot)
+            ALLOW_SWITCHING => ask_for(slot, .Switching)
+            ALLOW_PICTURES => ask_for(slot, .Pictures)
+            TAKE => {
+                change(slot, "hold", if Mac.chosen_segment(control) == 1 { "command" } else { "option" })
+                change(slot, "key", "tab")
+                with(slot) { mut a => a.setup.tried = false }
+            }
+            LOGIN => {
+                set_login(Mac.state(control) != 0)
+                look_at_login(slot)
+                with(slot) { mut a => a.setup.shown = .None }
+            }
+            MENUBAR => change(slot, "menubar", if Mac.state(control) != 0 { "true" } else { "false" })
+            _ => {}
+        }
+        update_setup(slot)
+    } }
+}
+
+fn set_login(on: bool) needs { Mac } {
+    let item = Mac.login_item(Mac.sm_service())
+    let status = Mac.login_status(item)
+    if on && status == NEEDS_APPROVAL { Mac.login_settings(Mac.sm_service()) }
+    else if on && status != OPENS_AT_LOGIN { let _ = Mac.login_on(item, 0) }
+    else if !on && status == OPENS_AT_LOGIN { let _ = Mac.login_off(item, 0) }
+}
+
+fn is_stale(asked: Option<Permission>) -> bool needs { Private } {
+    !Mac.trusted() || !Mac.may_post() || (!Mac.may_capture() && (allows("kTCCServiceScreenCapture") ?? asked == .Some(.Pictures)))
+}
+
+fn go_on(slot: u64) needs { All } {
+    let (page, asked) = with(slot) { mut a => (a.setup.page, a.setup.asked) }
+    match page {
+        .Permissions => {
+            save_progress(1)
+            if is_stale(asked) { return start_again(slot, true) }
+            note(slot)
+            with(slot) { mut a => a.setup.page = .Shortcut }
+        }
+        .Shortcut => {
+            save_progress(3)
+            end_setup(slot)
+        }
+    }
+}
+
+fn start_again(slot: u64, goes_on: bool) needs { Mac, std.sys.Fs } {
+    let _ = install_update(slot)
+    let now = std.perf.now_ns()
+    if now < with(slot, { mut a => std.mem.replace(mut a.setup.leaving, now + 5_000_000_000) }) { return }
+    if goes_on { remember_number("setup", 1) }
+    let config = Mac.open_config(Mac.ns_open())
+    Mac.set_second(config, true)
+    Mac.open_app(Mac.shared_workspace(Mac.ns_workspace()), Mac.bundle_url(Mac.main_bundle(Mac.ns_bundle())), config, 0)
+}
+
+fn leave_setup(slot: u64) needs { All } {
+    let asked = with(slot) { mut a => a.setup.asked }
+    end_setup(slot)
+    if !Mac.trusted() && allows("kTCCServiceAccessibility") != .Some(true) { return }
+    if is_stale(asked) { start_again(slot, false) } else { note(slot) }
+}
+
+fn end_setup(slot: u64) needs { Mac } {
+    let old = with(slot) { mut a => std.mem.replace(mut a.setup, Setup {}) }
+    if old.timer is .Some(t) { Mac.timer_stop(t) }
+    for w in [old.coach, old.window] {
+        if w is .Some(o) {
+            Mac.hide(o, .None)
+            let _ = Mac.release_later(o)
+        }
+    }
+    let _ = Mac.set_policy(Mac.shared_app(Mac.ns_application()), NO_DOCK_ICON)
+}
+
+const COACH_W: f64 = 500.0
+const COACH_H: f64 = 124.0
+const WORDS_H: f64 = 64.0
+
+fn ask_for(slot: u64, p: Permission) needs { Mac, Ours } {
+    let version = macos()
+    let pane = if p is .Switching {
+        if at_least(version, 27, 3) { let _ = Mac.ask_post() } else {
+            let options = Mac.dictionary(Mac.ns_dictionary())
+            with_ns("AXTrustedCheckOptionPrompt") { key => Mac.put(options, Mac.number_bool(Mac.ns_number(), true), key) }
+            let _ = Mac.ask_trust(options)
+        }
+        "Privacy_Accessibility"
+    } else {
+        let _ = Mac.ask_capture()
+        "Privacy_ScreenCapture"
+    }
+    let url = with_ns("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?$pane") { t => Mac.url(Mac.ns_url(), t) }
+    if url is .Some(u) { let _ = Mac.open_url(Mac.shared_workspace(Mac.ns_workspace()), u) }
+    with(slot) { mut a => a.setup.asked = .Some(p) }
+    let (coach, card, tile) = build_coach(advice(p, version, .List))
+    show_tile(coach, card, tile, takes_drops(p, version, .List))
+    let old = with(slot) { mut a =>
+        a.setup.moment = .List
+        a.setup.card = .Some((card, tile))
+        std.mem.replace(mut a.setup.coach, .Some(coach))
+    }
+    if old is .Some(o) {
+        Mac.hide(o, .None)
+        Mac.release(o)
+    }
+}
+
+const FIRST_LINE: i64 = 1
+const SECOND_LINE: i64 = 2
+
+fn say_in_coach(panel: Ref, words: (str, str)) needs { Mac } {
+    for (tag, text) in [(FIRST_LINE, words.0.clone()), (SECOND_LINE, words.1.clone())] {
+        if Mac.view_with_tag(Mac.content_view(panel), tag) is .Some(l) { with_ns(text) { t => Mac.set_text(l, t) } }
+    }
+}
+
+/// Shows the app to drag only while something takes it.
+fn show_tile(panel: Ref, card: Ref, tile: Ref, on: bool) needs { Mac } {
+    let h = if on { COACH_H } else { WORDS_H }
+    Mac.set_hidden(tile, !on)
+    let f = Mac.frame(panel)
+    Mac.set_window_frame(panel, rect(f.origin.x, f.origin.y + f.size.height - h, COACH_W, h), false)
+    Mac.set_frame(card, rect(0.0, 0.0, COACH_W, h))
+}
+
+fn build_coach(words: (str, str)) -> (Ref, Ref, Ref) needs { Mac, Ours } {
+    let panel = Mac.panel_init(Mac.alloc(Mac.ns_panel()), rect(0.0, 0.0, COACH_W, COACH_H), NON_ACTIVATING, BUFFERED, false)
+    Mac.set_released(panel, false)
+    Mac.set_level(panel, FLOATING_LEVEL)
+    Mac.set_behavior(panel, BEHAVIOR)
+    Mac.set_opaque(panel, false)
+    Mac.set_background(panel, Mac.clear_color(Mac.ns_color()))
+    Mac.set_hides(panel, false)
+    let colors = Mac.ns_color()
+    let root = stage(rect(0.0, 0.0, COACH_W, COACH_H))
+    let c = area(root, rect(0.0, 0.0, COACH_W, COACH_H), 18.0, Mac.window_color(colors), .Some(Mac.line_color(colors)))
+    Mac.set_tag(line(c, words.0, rect(18.0, 14.0, COACH_W - 36.0, 18.0), 13.0, SEMIBOLD, Mac.label_color(colors), LEFT), FIRST_LINE)
+    Mac.set_tag(line(c, words.1, rect(18.0, 33.0, COACH_W - 36.0, 17.0), 12.0, REGULAR, Mac.dim_color(colors), LEFT), SECOND_LINE)
+    let tile = area(c, rect(18.0, 62.0, COACH_W - 36.0, 46.0), 10.0, Mac.card_color(colors), .Some(Mac.line_color(colors)))
+    app_icon(tile, rect(10.0, 7.0, 32.0, 32.0))
+    let _ = line(tile, "Jugular", rect(52.0, 14.0, 200.0, 18.0), 13.0, SEMIBOLD, Mac.label_color(colors), LEFT)
+    symbol(tile, "hand.draw", rect(COACH_W - 76.0, 11.0, 24.0, 24.0), 16.0, Mac.dim_color(colors))
+    adopt(tile, Mac.view_init(Mac.alloc(Mac.class_named(c"JugularTile") ?? tile_class()), rect(0.0, 0.0, COACH_W - 36.0, 46.0)))
+    Mac.set_content(panel, root)
+    Mac.release(root)
+    // `area` gives what is inside its box.
+    (panel, Mac.superview(c) ?? c, Mac.superview(tile) ?? tile)
+}
+
+fn tile_class() -> objc.ObjcClass needs { Mac, Ours } {
+    let .Some(c) = Mac.class_new(Mac.ns_view(), c"JugularTile", 0) else { return Mac.ns_view() }
+    let _ = Mac.class_method(c, Mac.selector(c"acceptsFirstMouse:"), Ours.yes_event().raw(), c"B@:@")
+    let _ = Mac.class_method(c, Mac.selector(c"mouseDragged:"), Ours.dragged().raw(), c"v@:@")
+    let _ = Mac.class_method(c, Mac.selector(c"resetCursorRects"), Ours.cursors().raw(), c"v@:")
+    let _ = Mac.class_method(c, Mac.selector(c"draggingSession:sourceOperationMaskForDraggingContext:"), Ours.drag_kind().raw(), c"Q@:@q")
+    Mac.class_done(c)
+    c
+}
+
+@c_fn("jugular_cursors")
+pub fn on_cursors(view: Ref, cmd: objc.ObjcSel) { provide { Mac } { Mac.add_cursor(view, Mac.bounds(view), Mac.open_hand(Mac.ns_cursor())) } }
+
+@c_fn("jugular_drag")
+pub fn on_drag(view: Ref, cmd: objc.ObjcSel, event: Ref) {
+    provide { Mac } {
+        let item = Mac.drag_init(Mac.alloc(Mac.ns_drag()), Mac.bundle_url(Mac.main_bundle(Mac.ns_bundle())))
+        Mac.set_drag(item, rect(8.0, 5.0, 36.0, 36.0), Mac.own_icon(Mac.shared_app(Mac.ns_application())))
+        let _ = Mac.drag(view, Mac.array_of(Mac.ns_array(), item), event, view)
+        Mac.release(item)
+    }
+}
+
+@c_fn("jugular_drag_kind")
+pub fn on_drag_kind(view: Ref, cmd: objc.ObjcSel, session: Ref, context: i64) -> u64 { 1 }
+
+fn beside_settings(settings: Tile, screen: Tile, height: f64) -> (f64, f64) {
+    let x = std.num.clamp(settings.x + (settings.w - COACH_W) / 2.0, screen.x + 8.0, std.num.max(screen.x + screen.w - COACH_W - 8.0, screen.x + 8.0))
+    let below = settings.y + settings.h + 14.0
+    if below + height <= screen.y + screen.h - 8.0 { return (x, below) }
+    let above = settings.y - 14.0 - height
+    if above >= screen.y + 8.0 { return (x, above) }
+    let bottom = screen.y + screen.h - height - 8.0
+    let level = std.num.clamp(settings.y + (settings.h - height) / 2.0, screen.y + 8.0, bottom)
+    let (right, left) = (settings.x + settings.w + 14.0, settings.x - 14.0 - COACH_W)
+    if right + COACH_W <= screen.x + screen.w - 8.0 { return (right, level) }
+    if left >= screen.x + 8.0 { (left, level) } else { (x, bottom) }
+}
+
+fn move_coach(slot: u64, s: Scene) needs { Mac } {
+    let (coach, asked, window) = with(slot) { mut a => (a.setup.coach, a.setup.asked, a.setup.window) }
+    let .Some(panel) = coach else { return }
+    let done = if asked == .Some(Permission.Switching) { s.switching is .Allowed } else { s.pictures is .Allowed }
+    if done || !(s.page is .Permissions) {
+        Mac.hide(panel, .None)
+        Mac.release(panel)
+        with(slot) { mut a =>
+            a.setup.coach = .None
+            a.setup.asked = .None
+        }
+        Mac.activate(Mac.shared_app(Mac.ns_application()), true)
+        if window is .Some(w) { Mac.present(w, .None) }
+        return
+    }
+    let front = frontmost_pid()
+    let settings = with_ns("com.apple.systempreferences") { id => Mac.running_named(Mac.ns_running(), id) }
+    if Mac.count(settings) == 0 || Mac.app_pid(Mac.at(settings, 0)) != front { return Mac.hide(panel, .None) }
+    let (at, layers) = windows_of(front)
+    let .Some(t) = at else { return Mac.hide(panel, .None) }
+    let (now, before) = (moment(layers), with(slot) { mut a => a.setup.moment })
+    if now != before && asked is .Some(p) {
+        let version = macos()
+        say_in_coach(panel, advice(p, version, now))
+        if with(slot, { mut a => a.setup.card }) is .Some((card, tile)) { show_tile(panel, card, tile, takes_drops(p, version, now)) }
+        with(slot) { mut a => a.setup.moment = now }
+    }
+    let h = Mac.frame(panel).size.height
+    let (x, y) = beside_settings(t, screen_of(t), h)
+    Mac.set_window_frame(panel, rect(x, first_height() - y - h, COACH_W, h), false)
+    Mac.show_over(panel)
+}
+
+fn around(a: Option<Tile>, b: Tile) -> Tile {
+    let .Some(t) = a else { return b }
+    let (x, y) = (std.num.min(t.x, b.x), std.num.min(t.y, b.y))
+    Tile { x, y, w: std.num.max(t.x + t.w, b.x + b.w) - x, h: std.num.max(t.y + t.h, b.y + b.h) - y }
+}
+
+/// The area of all windows of an app, because a sheet or the window to choose a file can reach beyond the main one.
+fn windows_of(pid: i32) -> (Option<Tile>, Vec<i64>) needs { Mac } {
+    let layers: Vec<i64> = []
+    let area: Option<Tile> = .None
+    let .Some(list) = Mac.window_list(ONLY_VISIBLE | EXCLUDE_DESKTOP, 0) else { return (area, layers) }
+    defer Mac.release(list)
+    for i in 0..Mac.count(list) {
+        let w = read_window(Mac.at(list, i))
+        if w.pid != pid || w.width < 200.0 || w.height < 100.0 { continue }
+        layers.push(w.layer)
+        area = .Some(around(area, Tile { x: w.x, y: w.y, w: w.width, h: w.height }))
+    }
+    (area, layers)
+}
+
+fn screen_of(t: Tile) -> Tile needs { Mac } {
+    let top = first_height()
+    let screens = Mac.screens(Mac.ns_screen())
+    let best = t
+    for i in 0..Mac.count(screens) {
+        let f = Mac.visible_frame(Mac.at(screens, i))
+        let s = Tile { x: f.origin.x, y: top - f.origin.y - f.size.height, w: f.size.width, h: f.size.height }
+        if i == 0 || s.has(t.x + t.w / 2.0, t.y + t.h / 2.0) { best = s }
+    }
+    best
+}

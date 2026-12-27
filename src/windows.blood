@@ -1,0 +1,178 @@
+namespace jugular
+
+@derive(Eq)
+pub struct Known {
+    pub pid: i32
+    pub title: str = ""
+    pub subrole: str = ""
+    pub minimized: bool = false
+    pub fullscreen: bool = false
+    /// The app named it when last asked. Closed windows that it keeps, and tabs in the background, it does not.
+    pub listed: bool = true
+}
+
+pub struct Win {
+    pub id: u32
+    pub pid: i32
+    pub app: str = ""
+    pub title: str = ""
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub layer: i64 = 0
+    pub alpha: f64 = 1.0
+    pub onscreen: bool = false
+    pub elsewhere: bool = false
+    pub regular: bool = false
+    pub minimized: bool = false
+    pub hidden: bool = false
+    pub fullscreen: bool = false
+    pub windowless: bool = false
+    pub kept: Option<bool> = .None
+    pub likely: bool = false
+}
+
+pub const WINDOWLESS: u32 = 0x8000_0000
+
+pub struct Running { pub pid: i32, pub name: str, pub path: str = "" }
+
+const ALWAYS_RUNS: str = "/System/Library/CoreServices/Finder.app"
+
+pub fn without_window(running: Vec<Running>, all: Vec<Win>, own: i32) -> Vec<Win> {
+    [Win { id: WINDOWLESS | r.pid.to_u32(), pid: r.pid, app: r.name.clone(), width: 160.0, height: 100.0, regular: true, windowless: true }
+        for r in running if r.pid != own && r.path != ALWAYS_RUNS && !all.view_of().any { w => w.pid == r.pid }]
+}
+
+const MIN_WIDTH: f64 = 100.0
+const MIN_HEIGHT: f64 = 60.0
+
+pub fn plausible(w: Win) -> bool { w.layer == 0 && w.alpha > 0.0 && w.width >= MIN_WIDTH && w.height >= MIN_HEIGHT }
+
+pub fn switchable(w: Win, known: Option<Known>, answered: bool) -> bool {
+    if !plausible(w) || w.kept == .Some(false) { return false }
+    if known is .Some(k) { return (k.subrole == "AXStandardWindow" || k.subrole == "AXDialog") && (w.onscreen || w.elsewhere || w.kept == .Some(true) || k.listed) }
+    if w.onscreen { return !answered && w.regular }
+    w.regular && w.elsewhere && (w.likely || !w.title.is_empty())
+}
+
+/// `spaces` and `kinds` tell where it is, `kinds` 1 or 0 that no Space of another kind than those of the user has it.
+@derive(Copy, Eq) struct Row { tags: u64, state: u64, spaces: u64, kinds: u64, parent: u32 }
+
+const SHOWN: u64 = 2
+const IS_MINIMIZED: u64 = 1 << 60
+/// Stays when a window closes while its app is hidden, so it counts only as long as the app is.
+const HID_WITH_APP: u64 = 1 << 39
+
+fn Win.note(mut w: Win, r: Row) {
+    if w.onscreen { return }
+    w.minimized = r.tags & IS_MINIMIZED != 0
+    if r.kinds > 1 { return }
+    let others = OTHER_SPACES.to_u64()
+    w.elsewhere = r.spaces & others == others
+    w.kept = .Some(r.state & SHOWN != 0 || w.minimized || (w.hidden && (r.tags & HID_WITH_APP != 0 || r.parent != 0)))
+    w.likely = r.tags & 1 != 0 && r.parent == 0 && r.tags & 0x10000 == 0 && r.tags & 0x0300_0000_0040_0000 != 0
+}
+
+/// Accessibility gives no number without a private call, but the same place and size.
+pub fn take_at(mut wins: Vec<Win>, place: Tile, title: str) -> u32 {
+    let (at, most): (u64, i64) = (0, 0)
+    for i in 0..wins.len() {
+        let w = wins[i]
+        if w.layer != 0 || (w.x, w.y, w.width, w.height) != (place.x, place.y, place.w, place.h) { continue }
+        let points = 1 + (if w.title == title { 2 } else { 0 }) + (if w.onscreen { 1 } else { 0 })
+        if points > most {
+            at = i
+            most = points
+        }
+    }
+    if most == 0 { return 0 }
+    let id = wins[at].id
+    wins.retain { w => w.id != id }
+    id
+}
+
+pub fn remember(mut recents: Vec<u32>, visible: Vec<u32>, hidden: Vec<u32>) {
+    recents.retain { id => visible.contains(id) || hidden.contains(id) }
+    let fresh = [id for id in visible if !recents.contains(id)]
+    fresh.append_copy(recents)
+    let next: u64 = 0
+    for i in 0..fresh.len() {
+        if visible.contains(fresh[i]) {
+            fresh[i] = visible[next]
+            next += 1
+        }
+    }
+    if visible.get_cloned(0) is .Some(id) { put_first(mut fresh, id) }
+    for id in hidden { if !fresh.contains(id) { fresh.push(id) } }
+    recents = move fresh
+}
+
+fn put_first(mut recents: Vec<u32>, id: u32) {
+    let all: Vec<u32> = [id]
+    for other in recents { if other != id { all.push(other) } }
+    recents = move all
+}
+
+pub fn label(w: Win) -> str { clean(if w.title.is_empty() { w.app } else { w.title }) }
+
+fn clean(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c < 0x20 || (c >= 0x7f && c < 0xa0) { out.push(" ") } else { std.text.push_char(mut out, c) } }
+    out
+}
+
+pub fn wanted(w: Win, s: Shortcut, exceptions: Vec<Exception>, screen: Tile, front: i32) -> bool {
+    if excluded(w, exceptions) || (s.apps is .Active && w.pid != front) || (s.apps is .Others && w.pid == front) { return false }
+    if w.windowless { return s.windowless && !(s.apps is .Active) }
+    if (w.minimized && !s.minimized) || (w.hidden && !s.hidden) || (w.elsewhere && !s.other_spaces) { return false }
+    !s.pointer_screen || screen.has(w.x + w.width / 2.0, w.y + w.height / 2.0)
+}
+
+pub fn excluded(w: Win, exceptions: Vec<Exception>) -> bool {
+    if exceptions.is_empty() { return false }
+    let app = w.app.ascii_lower_str()
+    exceptions.view_of().any { e => e.app == app && match e.hide {
+        .All => true
+        .Titled => !e.title.is_empty() && w.title.ascii_lower_str().contains(e.title)
+        .Windowless => w.windowless
+        .No => false
+    } }
+}
+
+pub fn silent(app: str, fullscreen: bool, exceptions: Vec<Exception>) -> bool {
+    if exceptions.is_empty() { return false }
+    let name = app.ascii_lower_str()
+    exceptions.view_of().any { e => e.app == name && (e.off is .Always || (e.off is .Fullscreen && fullscreen)) }
+}
+
+pub fn put_in_order(mut wins: Vec<Win>, order: Order) {
+    match order {
+        .Recent => {}
+        .Title => wins.sort_by { a, b => label(a).ascii_lower_str().cmp(label(b).ascii_lower_str()) }
+        .App => {
+            put_in_order(mut wins, .Title)
+            wins.sort_by { a, b => a.app.ascii_lower_str().cmp(b.app.ascii_lower_str()) }
+        }
+    }
+}
+
+pub fn search(wins: Vec<Win>, typed: str) -> Vec<Win> {
+    let wanted = typed.trim().ascii_lower_str()
+    if wanted.is_empty() { return wins.clone() }
+    let found: Vec<(u64, u64)> = []
+    for i in 0..wins.len() {
+        let n = rank("${wins[i].app} ${label(wins[i])}".ascii_lower_str(), wanted)
+        if n > 0 { found.push((n, i)) }
+    }
+    found.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    [wins[i].clone() for (_, i) in found]
+}
+
+fn rank(text: str, typed: str) -> u64 {
+    if text.starts_with(typed) || text.contains(" $typed") { return 3 }
+    if text.contains(typed) { return 2 }
+    let next: u64 = 0
+    for i in 0..text.len() { if next < typed.len() && text.byte(i) == typed.byte(next) { next += 1 } }
+    if next == typed.len() { 1 } else { 0 }
+}

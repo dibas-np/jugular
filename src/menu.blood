@@ -1,0 +1,49 @@
+namespace jugular
+
+fn show_menu(slot: u64) needs { Mac } {
+    let (wants, menu, view, runs) = with(slot) { mut a => (a.config.menubar, a.menu, a.view, a.runs) }
+    if !runs || wants == menu.is_some() { return }
+    let bar = Mac.status_bar(Mac.ns_status_bar())
+    if menu is .Some(old) {
+        Mac.remove_item(bar, old)
+        let _ = Mac.release_later(old)
+        with(slot) { mut a => a.menu = .None }
+        return
+    }
+    let item = Mac.retain(Mac.status_item(bar, SQUARE))
+    let folder = string(Mac.url_path(Mac.bundle_url(Mac.main_bundle(Mac.ns_bundle()))))
+    let picture = with_ns("$folder/Contents/Resources/menubar.pdf") { p => Mac.image_file(Mac.alloc(Mac.ns_image()), p) }
+    if Mac.item_button(item) is .Some(b) {
+        with_ns("Jugular") { n => Mac.set_spoken(b, n) }
+        if picture is .Some(p) {
+            Mac.set_template(p, true)
+            Mac.set_image(b, p)
+            Mac.release(p)
+        }
+    }
+    let list = Mac.new(Mac.ns_menu())
+    for (title, key, tag) in [("Settings…", ",", OPEN), (update_button(.Ready), "", UPDATE), ("Quit Jugular", "q", QUIT)] {
+        if tag == QUIT { Mac.menu_add(list, Mac.menu_line(Mac.ns_menu_item())) }
+        let entry = with_ns(title) { t => with_ns(key) { k => Mac.menu_item(list, t, Mac.selector(c"setting:"), k) } }
+        Mac.set_target(entry, view)
+        Mac.set_tag(entry, tag)
+    }
+    show_update_item(list, with(slot) { mut a => a.update })
+    Mac.set_menu(item, list)
+    Mac.release(list)
+    with(slot) { mut a => a.menu = .Some(item) }
+}
+
+/// The menus that nobody sees, because Jugular has no menu bar. They make the usual keys work in its windows.
+fn hidden_menu() needs { Mac } {
+    let bar = Mac.new(Mac.ns_menu())
+    let list = Mac.new(Mac.ns_menu())
+    for (title, action, key) in [("Undo", c"undo:", "z"), ("Cut", c"cut:", "x"), ("Copy", c"copy:", "c"), ("Paste", c"paste:", "v"), ("Select All", c"selectAll:", "a"), ("Close", c"performClose:", "w")] {
+        let _ = with_ns(title) { t => with_ns(key) { k => Mac.menu_item(list, t, Mac.selector(action), k) } }
+    }
+    let entry = with_ns("Edit") { t => with_ns("") { k => Mac.menu_item(bar, t, Mac.selector(c"submenuAction:"), k) } }
+    Mac.set_submenu(entry, list)
+    Mac.release(list)
+    Mac.set_main_menu(Mac.shared_app(Mac.ns_application()), bar)
+    Mac.release(bar)
+}

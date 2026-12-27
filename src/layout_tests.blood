@@ -1,0 +1,105 @@
+namespace jugular
+
+fn wide(n: u64) -> Vec<f64> { [1.6 for _ in 0..n] }
+
+test "few windows make one centred row of large pictures" {
+    let l = arrange(wide(3), Look {}, 1700.0, 900.0)
+    assert l.tiles.len() == 3
+    assert l.look.size == 170.0
+    assert l.tiles[0].x == Look {}.margin() && l.tiles[2].y == Look {}.margin()
+    assert (l.w - (l.tiles[2].x + l.tiles[2].w) - Look {}.margin()).abs() < 0.001
+}
+
+test "a shorter last row is centred" {
+    let l = arrange(wide(7), Look {}, 1300.0, 900.0)
+    let last = l.tiles[6]
+    assert last.y > Look {}.margin()
+    let first = l.tiles.view_of().find_index { t => (t.y - last.y).abs() < 0.5 } ?? 0
+    assert (l.tiles[first].x - (l.w - last.x - last.w)).abs() < 0.001
+}
+
+test "every tile stays inside, for any number of windows" {
+    for n in 0..150u64 {
+        let l = arrange(wide(n), Look {}, 1500.0, 800.0)
+        assert l.w <= 1500.0 && l.h <= 800.0
+        for t in l.tiles { assert t.x >= 0.0 && t.y >= 0.0 && t.x + t.w <= l.w && t.y + t.h <= l.h }
+        if n <= 60 { assert l.tiles.len() == n }
+    }
+}
+
+test "very narrow and very wide windows stay readable" {
+    let l = arrange([0.1, 9.0], Look {}, 1700.0, 900.0)
+    assert l.tiles[0].w >= 0.75 * l.look.size
+    assert l.tiles[1].w <= 2.2 * l.look.size + 10.0 * 2.0
+}
+
+test "a point finds its tile" {
+    let l = arrange(wide(3), Look {}, 1700.0, 900.0)
+    let t = l.tiles[1]
+    assert l.hit(t.x + 1.0, t.y + 1.0) == .Some(1)
+    assert l.hit(1.0, 1.0) == .None
+}
+
+test "up and down go to the nearest tile and wrap" {
+    let l = arrange(wide(7), Look {}, 1300.0, 900.0)
+    let down = l.vertical(0, true)
+    assert l.tiles[down].y > l.tiles[0].y
+    assert l.tiles[l.vertical(down, false)].y == l.tiles[0].y
+    assert l.tiles[l.vertical(0, false)].y == l.tiles[6].y
+    assert arrange(wide(3), Look {}, 1700.0, 900.0).vertical(1, true) == 1
+}
+
+test "the header moves the tiles down and widens a narrow panel" {
+    let l = arrange(wide(1), Look { size: 60.0, header: HEADER }, 1500.0, 900.0)
+    assert l.tiles[0].y == Look {}.margin() + HEADER
+    assert l.w >= 260.0
+    assert (l.tiles[0].x - (l.w - l.tiles[0].x - l.tiles[0].w)).abs() < 0.001
+    assert arrange([], Look { header: HEADER }, 1500.0, 900.0).h > HEADER
+}
+
+test "every style and size stays inside, for any number of windows" {
+    for style in [Style.Thumbnails, .Icons, .List] {
+        for size in [60.0f64, 170.0, 400.0] {
+            for n in [0u64, 1, 7, 40, 150] {
+                let l = arrange(wide(n), Look { style, size, header: HEADER }, 1300.0, 700.0)
+                assert l.w <= 1300.0 && l.h <= 700.0 && l.tiles.len() <= n
+                if n <= 40 { assert l.tiles.len() == n }
+                for t in l.tiles { assert t.x >= 0.0 && t.x + t.w <= l.w + 0.001 && t.y + t.h <= l.h + 0.001 }
+            }
+        }
+    }
+}
+
+test "a panel larger than the screen allows has no tiles" {
+    assert arrange(wide(3), Look {}, 0.0, 0.0).tiles.len() == 0
+    assert arrange(wide(3), Look { style: .List }, 0.0, 0.0).tiles.len() == 0
+}
+
+test "up and down walk a list and wrap within its columns" {
+    let l = arrange(wide(5), Look { style: .List }, 1300.0, 700.0)
+    assert l.vertical(0, true) == 1 && l.vertical(4, true) == 0 && l.vertical(0, false) == 4
+}
+
+test "each button of each tile is inside it and finds its window" {
+    for style in [Style.Thumbnails, .Icons, .List] {
+        let l = arrange(wide(4), Look { style, size: 120.0 }, 1300.0, 700.0)
+        for at in 0..l.tiles.len() {
+            for i in 0..BUTTONS.len {
+                let b = l.look.button(l.tiles[at], i)
+                assert b.x > l.tiles[at].x && b.x + b.w <= l.tiles[at].x + l.tiles[at].w && b.y >= l.tiles[at].y
+                assert l.button_at(b.x + 7.0, b.y + 7.0) == .Some((at, BUTTONS[i]))
+                assert l.button_at(b.x - 2.0, b.y - 4.0) == .Some((at, BUTTONS[i])) && l.button_at(b.x + b.w + 2.0, b.y + b.h + 4.0) == .Some((at, BUTTONS[i]))
+            }
+        }
+        assert l.button_at(l.tiles[0].x + 5.0, l.tiles[0].y + 5.0) == .None
+    }
+}
+
+test "a panel stands beside the Dock at any edge and stays on the screen" {
+    let s = Tile { x: -1920.0, y: -98.0, w: 1920.0, h: 1080.0 }
+    assert beside(Tile { x: -1000.0, y: 860.0, w: 100.0, h: 120.0 }, s, 400.0, 200.0) == (-1150.0, 654.0)
+    assert beside(Tile { x: -1920.0, y: 300.0, w: 90.0, h: 90.0 }, s, 400.0, 200.0) == (-1824.0, 245.0)
+    assert beside(Tile { x: -90.0, y: 300.0, w: 90.0, h: 90.0 }, s, 400.0, 200.0) == (-496.0, 245.0)
+    let (x, y) = beside(Tile { x: -1910.0, y: 987.0, w: 100.0, h: 120.0 }, s, 400.0, 200.0)
+    assert x == -1920.0 && y + 200.0 <= 982.0
+}

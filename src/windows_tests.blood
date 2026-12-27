@@ -1,0 +1,227 @@
+namespace jugular
+
+fn window(id: u32) -> Win {
+    Win { id, pid: 1, app: "App", title: "Title", width: 800.0, height: 600.0, onscreen: true, regular: true }
+}
+
+fn after(before: Vec<u32>, visible: Vec<u32>, hidden: Vec<u32>) -> Vec<u32> {
+    let r = before.clone()
+    remember(mut r, visible, hidden)
+    r
+}
+
+test "offers what Accessibility calls a window, and nothing it calls a palette" {
+    let standard = Known { pid: 1, subrole: "AXStandardWindow" }
+    assert switchable(window(1), .Some(standard), true)
+    assert switchable(window(1), .Some(Known { pid: 1, subrole: "AXDialog" }), true)
+    assert !switchable(window(1), .Some(Known { pid: 1, subrole: "AXFloatingWindow" }), true)
+    assert !switchable(window(1), .Some(Known { pid: 1 }), true)
+}
+
+test "leaves out what is too small, invisible or not on the window layer" {
+    assert !switchable(Win { width: 40.0, ..window(1) }, .None, false)
+    assert !switchable(Win { height: 22.0, ..window(1) }, .None, false)
+    assert !switchable(Win { alpha: 0.0, ..window(1) }, .None, false)
+    assert !switchable(Win { layer: 25, ..window(1) }, .None, false)
+}
+
+test "a window on screen that a responsive app does not list is not one, but a hung app gets the benefit of the doubt" {
+    assert !switchable(window(1), .None, true)
+    assert switchable(window(1), .None, false)
+    assert !switchable(Win { regular: false, ..window(1) }, .None, false)
+}
+
+test "a window of another Space counts when it has a title" {
+    let away = Win { onscreen: false, elsewhere: true, ..window(1) }
+    assert switchable(away, .None, true)
+    assert !switchable(Win { title: "", onscreen: false, elsewhere: true, ..window(1) }, .None, true)
+    assert !switchable(Win { onscreen: false, ..window(1) }, .None, true)
+}
+
+test "a window that its app closed but keeps, or a tab in the background, is not offered" {
+    let standard = Known { pid: 1, subrole: "AXStandardWindow" }
+    let kept = Win { onscreen: false, ..window(1) }
+    assert switchable(kept, .Some(standard.clone()), true)
+    let unlisted = Known { listed: false, ..standard }
+    assert !switchable(kept, .Some(unlisted.clone()), true)
+    assert switchable(Win { onscreen: false, elsewhere: true, ..window(1) }, .Some(unlisted), true)
+}
+
+test "a window that its app no longer lists is marked, and those of other apps are not" {
+    let m = Memory {}
+    let known = Known { pid: 1, subrole: "AXStandardWindow", minimized: true }
+    m.learn(1, [(7, known.clone())], true)
+    m.learn(2, [(8, Known { pid: 2, minimized: true })], true)
+    m.learn(1, [(9, known)], true)
+    let gone = m.known.get(7)?
+    assert !gone.listed && !gone.minimized
+    assert (m.known.get(8)?).listed && (m.known.get(9)?).minimized
+}
+
+test "a window that Accessibility describes is the one in its place, once" {
+    let place = Tile { x: 0.0, y: 0.0, w: 800.0, h: 600.0 }
+    let wins: Vec<Win> = [Win { title: "a", onscreen: false, ..window(1) }, Win { title: "a", ..window(2) }, Win { title: "b", ..window(3) }, Win { layer: 3, ..window(4) }, Win { x: 1.0, ..window(5) }]
+    assert take_at(mut wins, place, "b") == 3 && take_at(mut wins, place, "a") == 2 && take_at(mut wins, place, "renamed") == 1
+    assert take_at(mut wins, place, "a") == 0 && ids(wins) == [4, 5]
+}
+
+test "a slow app keeps what it said, and its new windows still count" {
+    let m = Memory {}
+    m.learn(1, [(7, Known { pid: 1, subrole: "AXStandardWindow" }), (8, Known { pid: 1, subrole: "AXStandardWindow" })], true)
+    m.learn(1, [(8, Known { pid: 1, subrole: "AXStandardWindow", minimized: true })], false)
+    assert (m.known.get(7)?).listed && (m.known.get(8)?).minimized
+    assert switchable(Win { title: "", ..window(9) }, .None, m.answered.contains(1))
+}
+
+fn noted(tags: u64, state: u64, spaces: u64, kinds: u64, parent: u32, hidden: bool) -> Win {
+    let w = Win { title: "", onscreen: false, hidden, ..window(1) }
+    w.note(Row { tags, state, spaces, kinds, parent })
+    w
+}
+
+test "the window server tells a window of another Space from one that closed there" {
+    // The notes are from macOS 27.3.
+    let away = noted(0x3000_0010_0482_001, 3, 6, 1, 0, false)
+    assert away.elsewhere && away.kept == .Some(true) && switchable(away, .None, true)
+    let closed = noted(0x3000_0010_0480_001, 1, 6, 1, 0, false)
+    assert closed.kept == .Some(false) && !switchable(closed, .Some(Known { pid: 1, subrole: "AXStandardWindow" }), true)
+    assert !switchable(Win { title: "Left over", ..closed }, .None, true)
+    assert !switchable(noted(0x3000_0410_0480_400, 3, 6, 1, 0, false), .None, true) && !switchable(noted(0x3000_0010_0482_001, 3, 6, 1, 5, false), .None, true)
+}
+
+test "minimized and hidden windows are still in use, but not one that closed while its app was hidden" {
+    let mini = noted(0x1300_0001_0048_0001, 1, 5, 1, 0, false)
+    assert mini.minimized && !mini.elsewhere && mini.kept == .Some(true)
+    let hid = 0x2081_0048_0001u64
+    assert noted(hid, 1, 5, 1, 0, true).kept == .Some(true) && noted(hid, 1, 5, 1, 0, false).kept == .Some(false)
+    let full = noted(0x3000_0010_0482_001, 1, 8, 4, 0, false)
+    assert full.kept.is_none() && !full.elsewhere
+}
+
+test "a window that is on screen again is not taken for one that closed" {
+    let known = Known { pid: 1, subrole: "AXStandardWindow", listed: false }
+    let mini = noted(0x1300_0001_0048_0001, 1, 5, 1, 0, false)
+    assert switchable(mini, .Some(known), true)
+}
+
+test "a switch between two windows of one app counts, also when both go out of sight" {
+    let recents: Vec<u32> = [1, 2, 9]
+    put_first(mut recents, 2)
+    assert recents == [2, 1, 9] && after(recents, [9], [1, 2]) == [9, 2, 1]
+}
+
+test "an element is written down as Accessibility does" {
+    let t = ax_token(0x01020304, 42)
+    assert t[0] == 4 && t[3] == 1 && t[4] == 0 && t[8] == 0x6f && t[11] == 0x63 && t[12] == 42 && t[19] == 0
+}
+
+test "the first look takes the order on screen, then the rest" {
+    assert after([], [3, 1, 2], [9]) == [3, 1, 2, 9]
+    assert after([], [], []) == []
+}
+
+test "raising a window moves it to the front" {
+    assert after([1, 2, 3], [3, 1, 2], []) == [3, 1, 2]
+}
+
+test "a window of another Space keeps its place" {
+    assert after([9, 1, 2], [1, 2], [9]) == [1, 9, 2]
+    assert after([1, 9, 2], [2, 1], [9]) == [2, 9, 1]
+}
+
+test "closed windows go away" {
+    assert after([1, 2, 3], [1, 3], []) == [1, 3]
+}
+
+test "a window without a title shows the name of its app" {
+    assert label(window(1)) == "Title"
+    assert label(Win { title: "", ..window(1) }) == "App"
+}
+
+test "a title or an app name cannot send commands to the terminal" {
+    assert clean("a\x1b]0;b\x07") == "a ]0;b "
+    assert label(Win { title: "a\x1b]0;b\x07\nc\u{9b}d – 💬", ..window(1) }) == "a ]0;b  c d – 💬"
+}
+
+test "every window is remembered exactly once" (seed: u64) {
+    let rng = seed * 7919 + 13
+    let visible: Vec<u32> = []
+    let hidden: Vec<u32> = []
+    let before: Vec<u32> = []
+    for id in 0u32..24 {
+        rng = (rng * 1103515245 + 12345) % 2147483648
+        let n = (rng / 65536) % 6
+        if n < 2 { visible.push(id) } else if n < 4 { hidden.push(id) }
+        if n % 2 == 0 { before.push(id) }
+    }
+    let got = after(before, visible, hidden)
+    assert got.len() == visible.len() + hidden.len()
+    for id in visible { assert got.contains(id) }
+    for id in hidden { assert got.contains(id) }
+    let shown = [id for id in got if visible.contains(id)]
+    assert shown == visible
+}
+
+fn ids(wins: Vec<Win>) -> Vec<u32> { [w.id for w in wins] }
+
+fn few() -> Vec<Win> {
+    [
+        Win { app: "GitHub Desktop", title: "jugular", ..window(1) }, Win { app: "Finder", title: "Downloads", ..window(2) }
+        Win { app: "Safari", title: "Blood on GitHub", ..window(3) }, Win { app: "finder", title: "Applications", ..window(4) }
+    ]
+}
+
+fn with_setting(key: str, value: str) -> Config {
+    let s = Settings {}
+    let _ = s.set(key, value)
+    s.config()
+}
+
+test "typing finds apps and titles, and nothing typed finds all" {
+    assert ids(search(few(), "")) == [1, 2, 3, 4] && ids(search(few(), "  ")) == [1, 2, 3, 4]
+    assert ids(search(few(), "down")) == [2]
+    assert search(few(), "github").len() == 2 && search(few(), "GITHUB").len() == 2
+    assert search(few(), "zzz").is_empty()
+    assert ids(search(few(), "a")) == [4, 1, 2, 3] && ids(search(few(), "ghd")) == [1]
+}
+
+test "windows sort by title and by app" {
+    let w = few()
+    put_in_order(mut w, .Title)
+    assert ids(w) == [4, 3, 2, 1]
+    put_in_order(mut w, .App)
+    assert ids(w) == [4, 2, 1, 3]
+    put_in_order(mut w, .Recent)
+    assert ids(w) == [4, 2, 1, 3]
+}
+
+test "each filter leaves out its own windows only" {
+    let screen = Tile { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 }
+    let all = Settings {}.config().shortcuts[0].clone()
+    for (key, w) in [("minimized", Win { minimized: true, ..window(1) }), ("hidden", Win { hidden: true, ..window(1) }), ("other_spaces", Win { elsewhere: true, ..window(1) }), ("windowless", Win { windowless: true, ..window(1) })] {
+        let without = with_setting(key, "false").shortcuts[0].clone()
+        assert wanted(w, all, [], screen, 0)
+        assert !wanted(w, without, [], screen, 0) && wanted(window(1), without, [], screen, 0)
+    }
+    let mine = Shortcut { apps: .Active, ..all.clone() }
+    assert wanted(window(1), mine, [], screen, 1) && !wanted(window(1), mine, [], screen, 2) && !wanted(Win { windowless: true, ..window(1) }, mine, [], screen, 1)
+    let others = Shortcut { apps: .Others, ..all.clone() }
+    assert !wanted(window(1), others, [], screen, 1) && wanted(window(1), others, [], screen, 2)
+    let here = with_setting("screens", "pointer").shortcuts[0].clone()
+    assert wanted(window(1), here, [], screen, 0) && !wanted(Win { x: 1200.0, ..window(1) }, here, [], screen, 0)
+}
+
+fn named(hide: Hide, title: str) -> Vec<Exception> { [Exception { app: "app", hide, title: title.clone() }] }
+
+test "an exception hides an app, some of its titles, or it without a window" {
+    let none = Win { windowless: true, title: "", ..window(1) }
+    assert excluded(window(1), named(.All, "")) && excluded(none, named(.All, "")) && !excluded(Win { app: "Apple", ..window(1) }, named(.All, ""))
+    assert excluded(window(1), named(.Titled, "itl")) && !excluded(window(1), named(.Titled, "other"))
+    assert !excluded(window(1), named(.Titled, "")) && !excluded(Win { title: "", ..window(1) }, named(.Titled, "itl"))
+    assert excluded(none, named(.Windowless, "")) && !excluded(window(1), named(.Windowless, "")) && !excluded(window(1), named(.No, ""))
+}
+
+test "the shortcuts are off in an app, or only in its full screen" {
+    let off: Vec<Exception> = [Exception { app: "game", off: .Fullscreen }, Exception { app: "remote", off: .Always }]
+    assert silent("Remote", false, off) && silent("Game", true, off) && !silent("Game", false, off) && !silent("Mail", true, off)
+}

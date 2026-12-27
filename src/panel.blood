@@ -1,0 +1,511 @@
+namespace jugular
+
+struct Item {
+    tile: Tile, label: str, chosen: bool, dim: bool, buttons: bool, icon: Option<Ref>, shot: Option<Ref>, aspect: f64
+    marks: Vec<str>, unread: str
+}
+
+fn slot_of(view: Ref) -> u64 needs { Mac } {
+    let slot: u64 = 0
+    let _ = Mac.get_word(view, c"slot", mut slot)
+    slot
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> objc.CgRect { objc.CgRect.new(x, y, w, h) }
+
+fn fill(r: objc.CgRect, radius: f64, color: Ref) needs { Mac } {
+    Mac.use_color(color)
+    Mac.fill(Mac.rounded(Mac.ns_path(), r, radius, radius))
+}
+
+fn text_style(font: Ref, alignment: i64) -> Ref needs { Mac } {
+    let style = Mac.new(Mac.ns_paragraph())
+    Mac.set_break(style, CUT_AT_END)
+    Mac.set_alignment(style, alignment)
+    let out = Mac.dictionary(Mac.ns_dictionary())
+    with_ns("NSFont") { key => Mac.put(out, font, key) }
+    with_ns("NSParagraphStyle") { key => Mac.put(out, style, key) }
+    Mac.release(style)
+    out
+}
+
+fn draw_text(text: str, r: objc.CgRect, style: Ref, color: Ref) needs { Mac } {
+    with_ns("NSColor") { key => Mac.put(style, color, key) }
+    with_ns(text) { s => Mac.draw_text(s, r, style) }
+}
+
+fn App.has_buttons(a: App, i: u64) -> bool {
+    let windowless = i < a.wins.len() && a.wins[i].windowless
+    !windowless && (a.config.buttons is .Always || (a.config.buttons is .Chosen && i == a.switcher.at))
+}
+
+fn App.shown(a: App) -> u64 { std.num.min(a.layout.tiles.len(), a.wins.len()) }
+
+fn App.item(a: App, i: u64) -> Item {
+    let w = a.wins[i]
+    Item {
+        tile: a.layout.tiles[i], label: label(w), chosen: i == a.switcher.at, dim: w.minimized || w.hidden, buttons: a.has_buttons(i)
+        icon: a.icons.get_cloned(w.pid), shot: a.shots.get_cloned(w.id), aspect: w.width / w.height
+        marks: if a.config.status { marks(w) } else { [] }
+        unread: if a.switcher.mode is .Dock { "" } else { a.unread.get_cloned(w.pid) ?? "" }
+    }
+}
+
+fn marks(w: Win) -> Vec<str> {
+    let out: Vec<str> = []
+    if w.minimized { out.push("minus.rectangle") }
+    if w.hidden { out.push("eye.slash") }
+    if w.fullscreen { out.push("arrow.up.left.and.arrow.down.right") }
+    out
+}
+
+/// The layers of the panel, from the back. The window server draws them. A view that draws for itself would
+/// cost 100 MB of graphics memory, because macOS moves the drawing of large views to the graphics chip.
+pub struct Layers {
+    glow: Ref
+    pictures: Vec<Ref> = []
+    icons: Vec<Ref> = []
+    titles: Vec<Ref> = []
+    buttons: Vec<Ref> = []
+    badges: Vec<Ref> = []
+    header: Ref
+    spot: Ref
+    written: Vec<str> = []
+    counted: Vec<str> = []
+    strip: Option<Ref> = .None
+    strip_scale: f64 = 0.0
+}
+
+fn at_once(f: () -> ()) needs { Mac } {
+    let c = Mac.ca_transaction()
+    Mac.changes_begin(c)
+    Mac.changes_at_once(c, true)
+    f()
+    Mac.changes_end(c)
+}
+
+fn drawn(w: f64, h: f64, scale: f64, f: () -> ()) -> Option<Ref> needs { Mac } {
+    let .Some(space) = Mac.rgb() else { return .None }
+    defer Mac.release(space)
+    let (pw, ph) = ((w * scale).ceil(), (h * scale).ceil())
+    let .Some(canvas) = Mac.canvas(0, std.num.max(pw.to_u64(), 1), std.num.max(ph.to_u64(), 1), 8, 0, space, PREMULTIPLIED) else { return .None }
+    defer Mac.release(canvas)
+    Mac.canvas_move(canvas, 0.0, ph)
+    Mac.canvas_scale(canvas, scale, -scale)
+    Mac.use_context(Mac.ns_context(), Mac.context(Mac.ns_context(), canvas, true))
+    f()
+    Mac.use_context(Mac.ns_context(), .None)
+    Mac.canvas_picture(canvas)
+}
+
+fn hand_over(layer: Ref, picture: Option<Ref>) needs { Mac } {
+    Mac.set_contents(layer, picture)
+    if picture is .Some(p) { Mac.release(p) }
+}
+
+fn fill_up(mut layers: Vec<Ref>, n: u64, view: Ref) needs { Mac } {
+    while layers.len() < n {
+        let l = Mac.retain(Mac.layer_new(Mac.ca_layer()))
+        if Mac.layer(view) is .Some(v) { Mac.add_layer(v, l) }
+        layers.push(l)
+    }
+    for i in 0..layers.len() {
+        Mac.set_hidden(layers[i], i >= n)
+        if i >= n { Mac.set_contents(layers[i], .None) }
+    }
+}
+
+fn paint(slot: u64) needs { Mac } {
+    let (view, solid, l, items, look, h, scale, typed) = with(slot) { mut a =>
+        let solid: Option<Ref> = if a.config.material is .Solid { a.backdrop } else { .None }
+        (a.view, solid, std.mem.replace(mut a.layers, Layers { glow: a.layers.glow, header: a.layers.header, spot: a.layers.spot }), [a.item(i) for i in 0..a.shown()], a.layout.look, (a.layout.w, a.layout.h), a.scale, a.typed.clone())
+    }
+    Mac.use_appearance(Mac.ns_appearance(), Mac.appearance_of(view))
+    at_once() {
+        if solid is .Some(b) && Mac.layer(b) is .Some(back) { Mac.set_layer_color(back, Mac.cg_color(Mac.window_color(Mac.ns_color()))) }
+        place_glow(l.glow, items, look, h.1)
+        let list = look.style is .List
+        fill_up(mut l.pictures, if list { 0 } else { items.len() }, view)
+        fill_up(mut l.icons, items.len(), view)
+        fill_up(mut l.titles, items.len(), view)
+        fill_up(mut l.buttons, items.len(), view)
+        fill_up(mut l.badges, items.len(), view)
+        l.written.truncate(items.len())
+        l.counted.truncate(items.len())
+        while l.written.len() < items.len() {
+            l.written.push("")
+            l.counted.push("")
+        }
+        if l.strip_scale != scale {
+            if l.strip is .Some(s) { Mac.release(s) }
+            l.strip = draw_strip(look, scale)
+            l.strip_scale = scale
+        }
+        for i in 0..items.len() {
+            if !list { place_picture(l.pictures[i], items[i], look, h.1, scale) }
+            let t = items[i].tile
+            let side = look.badge()
+            let (x, top) = if list { (t.x + 10.0, t.y + (t.h - side) / 2.0) } else { (t.x + look.pad, t.y + look.pad + 1.0) }
+            Mac.set_layer_frame(l.icons[i], rect(x, h.1 - top - side, side, side))
+            Mac.set_opacity(l.icons[i], if items[i].dim && list { 0.5 } else { 1.0 })
+            Mac.set_contents(l.icons[i], icon_picture(items[i].icon, side * scale))
+            place_title(l.titles[i], mut l.written[i], items[i], look, x + side + 6.0, top, h.1, scale)
+            place_badge(l.badges[i], mut l.counted[i], items[i].unread, x + side, h.1 - top, scale)
+            let b = look.button(t, 0)
+            Mac.set_hidden(l.buttons[i], !items[i].buttons)
+            Mac.set_layer_frame(l.buttons[i], rect(b.x, h.1 - b.y - BUTTON, buttons_width(), BUTTON))
+            Mac.set_contents(l.buttons[i], l.strip)
+        }
+        Mac.set_hidden(l.header, look.header == 0.0)
+        if look.header > 0.0 {
+            let (w, height) = (h.0 - look.margin() * 2.0, look.text + 9.0)
+            let line = if items.is_empty() { "No window matches “$typed”" } else { typed }
+            Mac.set_layer_frame(l.header, rect(look.margin(), h.1 - look.margin() - height, w, height))
+            hand_over(l.header, drawn(w, height, scale) {
+                draw_text(line, rect(0.0, 0.0, w, height), text_style(Mac.font(Mac.ns_font(), look.text + 3.0), 1), Mac.label_color(Mac.ns_color()))
+            })
+        }
+    }
+    with(slot) { mut a => a.layers = l.clone() }
+}
+
+fn place_glow(glow: Ref, items: Vec<Item>, look: Look, h: f64) needs { Mac } {
+    let chosen = items.view_of().find_index { i => i.chosen }
+    Mac.set_hidden(glow, chosen is .None)
+    let .Some(at) = chosen else { return }
+    let t = items[at].tile
+    let list = look.style is .List
+    let inset = if list { 1.0 } else { 2.0 }
+    let accent = Mac.accent_color(Mac.ns_color())
+    Mac.set_layer_frame(glow, rect(t.x + inset, h - t.y - t.h + inset, t.w - inset * 2.0, t.h - inset * 2.0))
+    Mac.set_radius(glow, if list { 7.0 } else { 12.0 })
+    Mac.set_layer_color(glow, Mac.cg_color(Mac.with_alpha(accent, 0.32)))
+    Mac.set_border_color(glow, Mac.cg_color(accent))
+    Mac.set_border(glow, if list { 0.0 } else { 2.0 })
+}
+
+fn place_title(layer: Ref, mut written: str, item: Item, look: Look, x: f64, top: f64, h: f64, scale: f64) needs { Mac } {
+    let t = item.tile
+    let end = if item.buttons && !look.on_picture(t) { look.button(t, 0).x - 6.0 } else { t.x + t.w - (if look.style is .List { 10.0 } else { look.pad }) }
+    let (w, height) = (std.num.max(end - x, 0.0), look.text + 6.0)
+    Mac.set_layer_frame(layer, rect(x, h - top - 0.5 - height, w, height))
+    let color = if item.dim { Mac.dim_color(Mac.ns_color()) } else { Mac.label_color(Mac.ns_color()) }
+    let now = "${w.to_u64()} ${look.text.to_u64()} ${scale.to_u64()} ${item.dim} ${Mac.cg_hash(Mac.cg_color(color))} ${std.text.join(item.marks, " ")} ${item.label}"
+    if now == written { return }
+    written = move now
+    let side = look.text + 2.0
+    let room = w - item.marks.len().to_f64() * (side + 5.0)
+    hand_over(layer, drawn(w, height, scale) {
+        draw_text(item.label, rect(0.0, 1.0, std.num.max(room, 0.0), height), text_style(Mac.font(Mac.ns_font(), look.text), 0), color)
+        for i in 0..item.marks.len() { draw_symbol(item.marks[i], rect(room + 5.0 + i.to_f64() * (side + 5.0), (height - side) / 2.0, side, side), look.text * 0.85, Mac.dim_color(Mac.ns_color())) }
+    })
+}
+
+fn draw_symbol(name: str, r: objc.CgRect, size: f64, color: Ref) needs { Mac } {
+    let config = Mac.symbol_and(Mac.symbol_config(Mac.ns_symbol_config(), size, MEDIUM), Mac.symbol_color(Mac.ns_symbol_config(), color))
+    let plain = with_ns(name) { n => Mac.symbol_image(Mac.ns_image(), n, .None) }
+    let .Some(p) = plain else { return }
+    let .Some(image) = Mac.symbol_with(p, config) else { return }
+    let s = Mac.image_size(image)
+    Mac.draw_image(image, rect(r.origin.x + (r.size.width - s.width) / 2.0, r.origin.y + (r.size.height - s.height) / 2.0, s.width, s.height), objc.CgRect.zero(), DRAW_OVER, 1.0, true, .None)
+}
+
+fn place_badge(layer: Ref, mut counted: str, unread: str, x: f64, y: f64, scale: f64) needs { Mac } {
+    Mac.set_hidden(layer, unread.is_empty())
+    if unread.is_empty() { return }
+    let (h, w): (f64, f64) = (14.0, badge_width(unread))
+    Mac.set_layer_frame(layer, rect(x + 4.0 - w, y - h * 0.6, w, h))
+    let now = "${scale.to_u64()} $unread"
+    if now == counted { return }
+    counted = move now
+    let colors = Mac.ns_color()
+    hand_over(layer, drawn(w, h, scale) {
+        fill(rect(0.0, 0.0, w, h), h / 2.0, Mac.red(colors))
+        draw_text(unread, rect(0.0, 1.0, w, h), text_style(Mac.bold(Mac.ns_font(), 9.0), 1), Mac.white(colors))
+    })
+}
+
+fn badge_width(unread: str) -> f64 { std.num.clamp(unread.len().to_f64() * 6.0 + 7.0, 14.0, 34.0) }
+
+fn draw_strip(look: Look, scale: f64) -> Option<Ref> needs { Mac } {
+    let colors = Mac.ns_color()
+    let glyphs = text_style(Mac.bold(Mac.ns_font(), 10.0), 1)
+    let first = look.button(Tile { x: 0.0, y: 0.0, w: 500.0, h: BUTTON }, 0)
+    drawn(buttons_width(), BUTTON, scale) {
+        for i in 0..BUTTONS.len {
+            let x = look.button(Tile { x: 0.0, y: 0.0, w: 500.0, h: BUTTON }, i).x - first.x
+            let (color, glyph) = match BUTTONS[i] {
+                .Close => (Mac.red(colors), "×"), .Minimize => (Mac.yellow(colors), "–"), .Zoom => (Mac.green(colors), "+")
+                _ => (Mac.gray(colors), "⏻")
+            }
+            fill(rect(x, 0.0, BUTTON, BUTTON), BUTTON / 2.0, color)
+            draw_text(glyph, rect(x - 2.0, 0.5, BUTTON + 4.0, BUTTON), glyphs, Mac.with_alpha(Mac.black(colors), 0.65))
+        }
+    }
+}
+
+fn icon_picture(icon: Option<Ref>, pixels: f64) -> Option<Ref> needs { Mac } {
+    let .Some(i) = icon else { return .None }
+    let area = rect(0.0, 0.0, pixels, pixels)
+    Mac.picture_near(i, mut area, .None, .None)
+}
+
+fn place_picture(layer: Ref, item: Item, look: Look, h: f64, scale: f64) needs { Mac } {
+    let (x, top, w) = (item.tile.x + look.pad, item.tile.y + look.pad + look.caption(), item.tile.w - look.pad * 2.0)
+    let picture: Option<Ref> = if look.style is .Thumbnails { item.shot } else { .None }
+    let side = look.size * (if look.style is .Icons { 0.95 } else { 0.65 })
+    let (pw, ph) = if picture is .Some(_) { fit(item.aspect, w, look.size) } else { (side, side) }
+    Mac.set_layer_frame(layer, rect(x + (w - pw) / 2.0, h - top - (look.size + ph) / 2.0, pw, ph))
+    Mac.set_masks(layer, true)
+    Mac.set_radius(layer, if picture is .Some(_) { 6.0 } else { 0.0 })
+    Mac.set_opacity(layer, if item.dim { 0.5 } else { 1.0 })
+    Mac.set_contents(layer, if picture is .Some(_) { picture } else { icon_picture(item.icon, side * scale) })
+}
+
+@c_fn("jugular_yes_event")
+pub fn yes_event(view: Ref, cmd: objc.ObjcSel, event: Option<Ref>) -> bool { true }
+
+fn under(slot: u64, event: Ref) -> Option<(u64, Option<Deed>)> needs { Mac } {
+    let p = Mac.event_at(event)
+    with(slot) { mut a =>
+        let y = a.layout.h - p.y
+        let .Some(at) = a.layout.hit(p.x, y) else { return Option.None }
+        let deed: Option<Deed> = if a.has_buttons(at) && a.layout.button_at(p.x, y) is .Some(b) { .Some(b.1) } else { .None }
+        .Some((at, deed))
+    }
+}
+
+@c_fn("jugular_mouse_moved")
+pub fn on_mouse_moved(view: Ref, cmd: objc.ObjcSel, event: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        if slot == 0 { return }
+        let hovers = with(slot) { mut a => a.config.hover || a.switcher.mode is .Dock }
+        let at = under(slot, event)
+        if hovers && at is .Some(u) { send(slot, .Hover { at: u.0 }) }
+        point_at(slot, button_under(slot, at))
+    } }
+}
+
+fn button_under(slot: u64, at: Option<(u64, Option<Deed>)>) -> Option<(u32, Deed)> {
+    let .Some((tile, deed)) = at else { return .None }
+    let .Some(d) = deed else { return .None }
+    with(slot) { mut a => if tile < a.wins.len() { .Some((a.wins[tile].id, d)) } else { Option.None } }
+}
+
+fn point_at(slot: u64, hot: Option<(u32, Deed)>) needs { Mac } {
+    let (changed, spot, place, pressed) = with(slot) { mut a =>
+        let changed = a.hot != hot
+        a.hot = hot
+        let place: Option<Tile> = .None
+        if hot is .Some(h) {
+            for i in 0..a.shown() { if a.wins[i].id == h.0 { for b in 0..BUTTONS.len { if BUTTONS[b] == h.1 { place = .Some(a.layout.look.button(a.layout.tiles[i], b)) } } } }
+        }
+        (changed, a.layers.spot, place, a.pressed.is_some() && a.pressed == hot)
+    }
+    if !changed && !pressed && place.is_none() { return }
+    let h = with(slot) { mut a => a.layout.h }
+    at_once() {
+        Mac.set_hidden(spot, place is .None)
+        if place is .Some(t) {
+            let colors = Mac.ns_color()
+            Mac.set_layer_frame(spot, rect(t.x - 1.0, h - t.y - t.h - 1.0, t.w + 2.0, t.h + 2.0))
+            Mac.set_radius(spot, t.w / 2.0 + 1.0)
+            Mac.set_layer_color(spot, Mac.cg_color(if pressed { Mac.with_alpha(Mac.black(colors), 0.35) } else { Mac.with_alpha(Mac.white(colors), 0.3) }))
+        }
+    }
+}
+
+@c_fn("jugular_mouse_down")
+pub fn on_mouse_down(view: Ref, cmd: objc.ObjcSel, event: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        if slot == 0 { return }
+        let found = under(slot, event)
+        let .Some((at, deed)) = found else { return }
+        if deed is .None { return send(slot, .Click { at }) }
+        let button = button_under(slot, found)
+        with(slot) { mut a => a.pressed = button }
+        point_at(slot, button)
+    } }
+}
+
+@c_fn("jugular_mouse_dragged")
+pub fn on_mouse_dragged(view: Ref, cmd: objc.ObjcSel, event: Ref) {
+    provide { Mac } {
+        let slot = slot_of(view)
+        if slot != 0 { point_at(slot, button_under(slot, under(slot, event))) }
+    }
+}
+
+@c_fn("jugular_mouse_up")
+pub fn on_mouse_up(view: Ref, cmd: objc.ObjcSel, event: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        if slot == 0 { return }
+        let found = under(slot, event)
+        let button = button_under(slot, found)
+        let was = with(slot) { mut a => std.mem.replace(mut a.pressed, .None) }
+        point_at(slot, .None)
+        if was.is_none() || was != button { return }
+        if found is .Some((at, deed)) && deed is .Some(d) { send(slot, .Button { at, deed: d }) }
+    } }
+}
+
+@c_fn("jugular_other_mouse_down")
+pub fn on_other_mouse_down(view: Ref, cmd: objc.ObjcSel, event: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        if slot == 0 || Mac.button_number(event) != 2 { return }
+        if under(slot, event) is .Some(u) { send(slot, .Button { at: u.0, deed: .Close }) }
+    } }
+}
+
+@c_fn("jugular_tick")
+pub fn on_tick(view: Ref, cmd: objc.ObjcSel, timer: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        if slot != 0 { pooled() { tick(slot) } }
+    } }
+}
+
+@c_fn("jugular_app_changed")
+pub fn on_app_changed(view: Ref, cmd: objc.ObjcSel, notice: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        if slot == 0 { return }
+        let pid: i32 = 0
+        if Mac.user_info(notice) is .Some(info) && field(info, "NSWorkspaceApplicationKey") is .Some(app) && Mac.is_kind(app, Mac.ns_running()) { pid = Mac.app_pid(app) }
+        hear_of(slot, pid)
+    } }
+}
+
+@c_fn("jugular_quitting")
+pub fn on_quitting(view: Ref, cmd: objc.ObjcSel, notice: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, std.sys.Host } {
+        let slot = slot_of(view)
+        if slot == 0 { return }
+        end_edit(slot)
+        give_back(slot)
+        finish_updates(slot)
+    } }
+}
+
+@c_fn("jugular_closing")
+pub fn on_closing(view: Ref, cmd: objc.ObjcSel, notice: Ref) {
+    provide { Mac } {
+        let slot = slot_of(view)
+        if slot != 0 { end_edit(slot) }
+    }
+}
+
+@c_fn("jugular_told_to_end")
+pub fn on_told_to_end(data: u64) { provide { Mac } { later(0.0, Mac.shared_app(Mac.ns_application()), c"terminate:") } }
+
+fn hear_signals() needs { Mac } {
+    for what in [HANG_UP, INTERRUPT, TERMINATE] {
+        // Who started it with `nohup` wants it to stay.
+        if Mac.on_signal(what, IGNORE) == IGNORE { continue }
+        let source = Mac.source(Mac.signal_source(), what.to_u64(), 0, Mac.main_queue())
+        if source == 0 { continue }
+        Mac.source_calls(source, Mac.told_to_end())
+        Mac.source_starts(source)
+    }
+}
+
+fn view_class() -> objc.ObjcClass needs { Mac, Ours } {
+    let made = Mac.class_new(Mac.ns_view(), c"JugularView", 0)
+    assert made.is_some()
+    let .Some(c) = made else { return Mac.ns_view() }
+    let methods = [
+        (c"acceptsFirstMouse:", Ours.yes_event().raw(), c"B@:@"), (c"mouseMoved:", Ours.mouse_moved().raw(), c"v@:@")
+        (c"mouseDown:", Ours.mouse_down().raw(), c"v@:@"), (c"mouseUp:", Ours.mouse_up().raw(), c"v@:@"), (c"mouseDragged:", Ours.mouse_dragged().raw(), c"v@:@")
+         (c"otherMouseDown:", Ours.other_mouse_down().raw(), c"v@:@")
+        (c"setting:", Ours.setting().raw(), c"v@:@"), (c"applicationShouldHandleReopen:hasVisibleWindows:", Ours.reopen().raw(), c"B@:@B")
+        (c"tick:", Ours.tick().raw(), c"v@:@"), (c"setup:", Ours.setup().raw(), c"v@:@"), (c"setupTick:", Ours.setup_tick().raw(), c"v@:@")
+        (c"appChanged:", Ours.app_changed().raw(), c"v@:@"), (c"quitting:", Ours.quitting().raw(), c"v@:@")
+        (c"updates:", Ours.updates().raw(), c"v@:@"), (c"updated:", Ours.updated().raw(), c"v@:@")
+        (c"owed:", Ours.owed().raw(), c"v@:@"), (c"noticed:", Ours.noticed().raw(), c"v@:@"), (c"closing:", Ours.closing().raw(), c"v@:@")
+    ]
+    let ok = Mac.class_word(c, c"slot", 8, 3, c"Q")
+    for (name, code, types) in methods { ok = Mac.class_method(c, Mac.selector(name), code, types) && ok }
+    assert ok
+    Mac.class_done(c)
+    c
+}
+
+const NON_ACTIVATING: u64 = 1 << 7
+const ON_ALL_SPACES: u64 = 1
+const STATIONARY: u64 = 1 << 4
+const NOT_IN_WINDOW_CYCLE: u64 = 1 << 6
+const OVER_FULL_SCREEN: u64 = 1 << 8
+const BEHAVIOR: u64 = ON_ALL_SPACES | STATIONARY | NOT_IN_WINDOW_CYCLE | OVER_FULL_SCREEN
+const POP_UP_LEVEL: i64 = 101
+const MOUSE_MOVED: u64 = 0x02
+const ACTIVE_ALWAYS: u64 = 0x80
+const IN_VISIBLE_RECT: u64 = 0x200
+const TRACKING: u64 = MOUSE_MOVED | ACTIVE_ALWAYS | IN_VISIBLE_RECT
+
+fn build(own: i32) -> u64 needs { Mac, Ours } {
+    let zero = rect(0.0, 0.0, 100.0, 100.0)
+    let panel = Mac.panel_init(Mac.alloc(Mac.ns_panel()), zero, NON_ACTIVATING, BUFFERED, false)
+    Mac.set_level(panel, POP_UP_LEVEL)
+    Mac.set_behavior(panel, BEHAVIOR)
+    Mac.set_opaque(panel, false)
+    Mac.set_background(panel, Mac.clear_color(Mac.ns_color()))
+    Mac.set_hides(panel, false)
+    Mac.set_animation(panel, NO_ANIMATION)
+    let view = Mac.view_init(Mac.alloc(view_class()), zero)
+    Mac.add_tracking(view, Mac.tracking_init(Mac.alloc(Mac.ns_tracking()), zero, TRACKING, view, .None))
+    Mac.set_layered(view, true)
+    let (glow, header, spot) = (Mac.retain(Mac.layer_new(Mac.ca_layer())), Mac.retain(Mac.layer_new(Mac.ca_layer())), Mac.retain(Mac.layer_new(Mac.ca_layer())))
+    Mac.set_z(spot, 1.0)
+    Mac.set_hidden(spot, true)
+    if Mac.layer(view) is .Some(l) {
+        Mac.add_layer(l, glow)
+        Mac.add_layer(l, header)
+        Mac.add_layer(l, spot)
+    }
+    let slot = std.hot.box_new<App>(App { config: Settings {}.config(), own, view, panel, layers: Layers { glow, header, spot } })
+    let _ = Mac.set_word(view, c"slot", slot)
+    dress(slot)
+    slot
+}
+
+fn dress(slot: u64) needs { Mac } {
+    let (panel, view, old, material, theme, corners) = with(slot) { mut a =>
+        (a.panel, a.view, std.mem.replace(mut a.backdrop, .None), a.config.material, a.config.theme, a.config.corners)
+    }
+    let area = Mac.frame(view)
+    Mac.remove_view(view)
+    // macOS 26 has glass. Before that the panel is frosted.
+    let glass: Option<objc.ObjcClass> = if material is .Glass | .Clear { Mac.class_named(c"NSGlassEffectView") } else { .None }
+    let back = if glass is .Some(class) {
+        let g = Mac.view_init(Mac.alloc(class), area)
+        Mac.set_glass_radius(g, corners)
+        Mac.set_glass_style(g, if material is .Clear { 1 } else { 0 })
+        Mac.set_content(g, view)
+        g
+    } else {
+        let plain = material is .Solid
+        let v = Mac.view_init(Mac.alloc(if plain { Mac.ns_view() } else { Mac.ns_effect() }), area)
+        if !plain {
+            Mac.set_material(v, HEADS_UP_DISPLAY)
+            Mac.set_state(v, STAYS_ACTIVE)
+        }
+        Mac.set_layered(v, true)
+        if Mac.layer(v) is .Some(layer) {
+            Mac.set_radius(layer, corners)
+            Mac.set_masks(layer, true)
+        }
+        Mac.add_view(v, view)
+        v
+    }
+    Mac.set_content(panel, back)
+    if old is .Some(o) { Mac.release(o) }
+    let look: Option<Ref> = if theme is .System { .None } else {
+        with_ns(if theme is .Dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" }) { n => Mac.appearance(Mac.ns_appearance(), n) }
+    }
+    Mac.set_appearance(panel, look)
+    with(slot) { mut a => a.backdrop = .Some(back) }
+}

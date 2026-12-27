@@ -1,0 +1,156 @@
+namespace jugular
+
+const MS_DOCK: u64 = 1_000_000
+const DELAY: u64 = 250 * MS_DOCK
+
+fn icon(i: i32) -> Option<(i32, Tile)> { .Some((i, Tile { x: 100.0 + i.to_f64() * 60.0, y: 900.0, w: 60.0, h: 60.0 })) }
+const PANEL: Tile = Tile { x: 100.0, y: 680.0, w: 500.0, h: 200.0 }
+
+fn showing(now: u64) -> Dock {
+    let d = Dock {}
+    d.point(icon(0), (130.0, 930.0), now - DELAY, DELAY)
+    let _ = d.step(.Some((0, PANEL)), (130.0, 930.0), false, now)
+    d
+}
+
+test "a preview waits for the delay, and a sweep over the Dock shows none" {
+    let d = Dock {}
+    d.point(icon(0), (130.0, 930.0), 1000 * MS_DOCK, DELAY)
+    assert d.step(.None, (130.0, 930.0), false, 1200 * MS_DOCK) == .Wait
+    d.point(icon(1), (190.0, 930.0), 1210 * MS_DOCK, DELAY)
+    assert d.step(.None, (190.0, 930.0), false, 1300 * MS_DOCK) == .Wait
+    assert d.step(.None, (190.0, 930.0), false, 1460 * MS_DOCK) == .Preview { pid: 1 }
+    d.point(.None, (190.0, 700.0), 1470 * MS_DOCK, DELAY)
+    assert d.step(.None, (190.0, 700.0), false, 1480 * MS_DOCK) == .Stop
+}
+
+test "along the Dock the next icon takes over at once" {
+    let d = showing(1000 * MS_DOCK)
+    d.point(icon(1), (165.0, 930.0), 1010 * MS_DOCK, DELAY)
+    assert d.step(.Some((0, PANEL)), (170.0, 930.0), false, 1030 * MS_DOCK) == .Wait
+    assert d.step(.Some((0, PANEL)), (190.0, 930.0), false, 1060 * MS_DOCK) == .Preview { pid: 1 }
+}
+
+test "on the way to the preview another icon does not take over, until the pointer rests there" {
+    let d = showing(1000 * MS_DOCK)
+    d.point(icon(1), (162.0, 915.0), 1010 * MS_DOCK, DELAY)
+    for i in 1..6u64 {
+        let p = (160.0 + i.to_f64() * 4.0, 915.0 - i.to_f64() * 2.0)
+        assert d.step(.Some((0, PANEL)), p, false, (1000 + i * 30) * MS_DOCK) == .Wait
+    }
+    assert d.step(.Some((0, PANEL)), (180.0, 905.0), false, 1200 * MS_DOCK) == .Wait
+    assert d.step(.Some((0, PANEL)), (180.0, 905.0), false, 1290 * MS_DOCK) == .Preview { pid: 1 }
+}
+
+test "soon after a preview the next one comes without the delay" {
+    let d = showing(1000 * MS_DOCK)
+    d.point(.None, (400.0, 990.0), 1010 * MS_DOCK, DELAY)
+    d.point(icon(2), (250.0, 930.0), 1300 * MS_DOCK, DELAY)
+    assert d.step(.None, (250.0, 930.0), false, 1345 * MS_DOCK) == .Preview { pid: 2 }
+    d.point(icon(1), (190.0, 930.0), 3000 * MS_DOCK, DELAY)
+    assert d.step(.None, (190.0, 930.0), false, 3100 * MS_DOCK) == .Wait
+}
+
+test "a press on the icon ends the preview, and it stays away until the pointer leaves the icon" {
+    let d = showing(1000 * MS_DOCK)
+    assert d.step(.Some((0, PANEL)), (130.0, 930.0), true, 1030 * MS_DOCK) == .End
+    d.point(icon(0), (131.0, 931.0), 1500 * MS_DOCK, DELAY)
+    assert d.over.is_none() && d.step(.None, (131.0, 931.0), false, 5000 * MS_DOCK) == .Stop
+    d.point(.None, (131.0, 931.0), 5100 * MS_DOCK, DELAY)
+    d.point(icon(0), (131.0, 931.0), 5200 * MS_DOCK, DELAY)
+    assert d.over.is_none()
+    d.point(icon(1), (159.0, 930.0), 6000 * MS_DOCK, DELAY)
+    assert d.step(.None, (190.0, 930.0), false, 6300 * MS_DOCK) == .Preview { pid: 1 }
+}
+
+test "something dragged over the Dock shows no preview, and a press on the preview keeps it" {
+    let d = Dock {}
+    d.point(icon(0), (130.0, 930.0), 1000 * MS_DOCK, DELAY)
+    assert d.step(.None, (130.0, 930.0), true, 1300 * MS_DOCK) == .Stop
+    let s = showing(1000 * MS_DOCK)
+    s.point(.None, (300.0, 700.0), 1010 * MS_DOCK, DELAY)
+    assert s.step(.Some((0, PANEL)), (300.0, 700.0), true, 1030 * MS_DOCK) == .Wait
+}
+
+test "a preview ends a while after the pointer leaves it and its icon" {
+    let d = showing(1000 * MS_DOCK)
+    d.point(.None, (900.0, 300.0), 1010 * MS_DOCK, DELAY)
+    assert d.step(.Some((0, PANEL)), (900.0, 300.0), false, 1030 * MS_DOCK) == .Wait
+    assert d.step(.Some((0, PANEL)), (300.0, 700.0), false, 1200 * MS_DOCK) == .Wait
+    assert d.step(.Some((0, PANEL)), (900.0, 300.0), false, 1300 * MS_DOCK) == .Wait
+    assert d.step(.Some((0, PANEL)), (900.0, 300.0), false, 1640 * MS_DOCK) == .End
+}
+
+test "a pointer heads for a panel only when its line meets it" {
+    assert heads_for((130.0, 930.0), (160.0, 910.0), PANEL)
+    assert !heads_for((130.0, 930.0), (160.0, 930.0), PANEL)
+    assert !heads_for((160.0, 910.0), (130.0, 930.0), PANEL)
+    assert !heads_for((130.0, 930.0), (130.0, 930.0), PANEL)
+    assert heads_for((30.0, 500.0), (50.0, 520.0), Tile { x: 90.0, y: 400.0, w: 400.0, h: 300.0 })
+}
+
+fn app_with(n: u64, dock: bool) -> App {
+    let none = Ref { raw: 0 }
+    let a = App { config: Settings {}.config(), own: 0, view: none, panel: none, layers: Layers { glow: none, header: none, spot: none } }
+    a.screen = Tile { x: 0.0, y: 0.0, w: 1500.0, h: 900.0 }
+    a.front = 7
+    a.switcher.mode = if dock { .Dock } else { .Keys }
+    for i in 0..n { a.all.push(Win { id: i.to_u32(), pid: 7, app: "Safari", title: "Page $i", width: 1600.0, height: 1000.0, onscreen: true }) }
+    a
+}
+
+test "a preview has all windows of its app, whatever the switcher leaves out" {
+    for dock in [true, false] {
+        let a = app_with(4, dock)
+        a.front = if dock { 7 } else { 1 }
+        a.config.shortcuts[0].minimized = false
+        a.config.shortcuts[0].hidden = false
+        a.config.shortcuts[0].other_spaces = false
+        a.all[1].minimized = true
+        a.all[2].hidden = true
+        a.all[3].elsewhere = true
+        a.all.push(Win { id: 9, pid: 8, app: "Mail", width: 900.0, height: 900.0 })
+        a.choose()
+        assert a.wins.len() == (if dock { 4 } else { 2 })
+        a.config.exceptions = [Exception { app: "safari", hide: .All }]
+        a.choose()
+        assert a.wins.len() == (if dock { 0 } else { 1 })
+    }
+}
+
+test "in a preview many windows become a list instead of tiny pictures" {
+    let few = app_with(5, true)
+    few.choose()
+    assert few.layout.look.style is .Thumbnails && few.wins.len() == 5
+    let many = app_with(60, true)
+    many.choose()
+    assert many.layout.look.style is .List && many.wins.len() == 60
+    let keys = app_with(60, false)
+    keys.choose()
+    assert keys.layout.look.style is .Thumbnails && keys.wins.len() == 60
+}
+
+test "apps without a window come last, and only those that have none at all" {
+    let a = app_with(2, false)
+    a.own = 5
+    a.running = [Running { pid: 7, name: "Safari" }, Running { pid: 5, name: "Jugular" }, Running { pid: 3, name: "Notes" }, Running { pid: 4, name: "Mail" }, Running { pid: 2, name: "Finder", path: ALWAYS_RUNS }]
+    a.config.shortcuts[0].minimized = false
+    for i in 0..2u64 { a.all[i].minimized = true }
+    a.choose()
+    assert [w.app.clone() for w in a.wins] == ["Mail", "Notes"] && a.wins[0].windowless && a.wins[0].id >= WINDOWLESS
+    a.config.exceptions = [Exception { app: "mail", hide: .Windowless }]
+    a.choose()
+    assert [w.app.clone() for w in a.wins] == ["Notes"]
+    a.config.shortcuts[0].windowless = false
+    a.choose()
+    assert a.wins.is_empty()
+    let d = app_with(0, true)
+    d.running = [Running { pid: 7, name: "Safari" }]
+    d.choose()
+    assert d.wins.is_empty()
+}
+
+test "a badge has room for its number" {
+    assert badge_width("•") == 14.0 || badge_width("•") < 27.0
+    assert badge_width("3") == 14.0 && badge_width("12") > badge_width("3") && badge_width("a long label") == 34.0
+}

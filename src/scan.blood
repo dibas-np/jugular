@@ -1,0 +1,428 @@
+namespace jugular
+
+const ONLY_VISIBLE: u32 = 1
+const EXCLUDE_DESKTOP: u32 = 16
+const OTHER_SPACES: i32 = 6
+const ALL_SPACES: i32 = 7
+const FULLSCREEN: i32 = 4
+const ALL_APPLICATIONS: u64 = 1
+const ALL_SPACES_TOO: u64 = 16
+const AX_TIMEOUT: f32 = 0.1
+const PATIENCE: u64 = 100_000_000
+const HUNG_FOR: u64 = 10_000_000_000
+
+fn ax(e: Ref, name: str) -> Option<Ref> needs { Mac } {
+    let value: u64 = 0
+    let status = with_ns(name) { key => Mac.ax_get(e, key, mut value) }
+    if status != 0 || value == 0 { .None } else { .Some(Ref { raw: value }) }
+}
+
+fn ax_string(e: Ref, name: str) -> str needs { Mac } {
+    let .Some(v) = ax(e, name) else { return "" }
+    defer Mac.release(v)
+    string(.Some(v))
+}
+
+fn ax_bool(e: Ref, name: str) -> Option<bool> needs { Mac } {
+    let .Some(v) = ax(e, name) else { return .None }
+    defer Mac.release(v)
+    .Some(Mac.is_kind(v, Mac.ns_number()) && Mac.boolean(v))
+}
+
+const AX_OK: i32 = 0
+const AX_NO_ANSWER: i32 = -25204
+const AX_GONE: i32 = -25202
+/// The user lets Jugular control some apps only, and this is not one of them.
+const AX_REFUSED: i32 = -25211
+
+fn each_ax_window(pid: i32, f: (Ref, u32) -> ()) -> i32 needs { Private } {
+    let .Some(app) = Mac.ax_app(pid) else { return AX_NO_ANSWER }
+    defer Mac.release(app)
+    let _ = Mac.ax_timeout(app, AX_TIMEOUT)
+    let raw: u64 = 0
+    let status = with_ns("AXWindows") { key => Mac.ax_get(app, key, mut raw) }
+    if status != AX_OK { return status }
+    if raw == 0 { return AX_NO_ANSWER }
+    let list = Ref { raw }
+    defer Mac.release(list)
+    if !Mac.is_kind(list, Mac.ns_array()) { return AX_NO_ANSWER }
+    let end = std.perf.now_ns() + PATIENCE
+    let number_of = private(c"_AXUIElementGetWindow")
+    let wins = if number_of == 0 { server_windows(pid) } else { [] }
+    for i in 0..Mac.count(list) {
+        let e = Mac.at(list, i)
+        let _ = Mac.ax_timeout(e, AX_TIMEOUT)
+        let id = if number_of == 0 { take_at(mut wins, ax_frame(e), ax_string(e, "AXTitle")) } else { ax_number(number_of, e) }
+        if id != 0 { f(e, id) }
+        if std.perf.now_ns() > end { return AX_NO_ANSWER }
+    }
+    AX_OK
+}
+
+fn ax_number(f: u64, e: Ref) -> u32 needs { Private } {
+    let id: u32 = 0
+    if SkyLight.ax_window(f, e, mut id) == AX_OK { id } else { 0 }
+}
+
+/// Whether an element is of app `pid`. An app can name one of another app, which would get what we do to it.
+fn is_of(e: Ref, pid: i32) -> bool needs { Mac } {
+    let owner: i32 = 0
+    Mac.ax_pid(e, mut owner) == AX_OK && owner == pid
+}
+
+const SEARCH: u64 = 60_000_000
+
+/// `known` is one from before, which stays good when the window goes to another Space, where its app no longer
+/// lists it.
+fn find_element(id: u32, pid: i32, known: Option<Ref>, mut busy: bool) -> Option<Ref> needs { Private } {
+    let number_of = private(c"_AXUIElementGetWindow")
+    if known is .Some(e) && number_of != 0 && is_of(e, pid) && ax_number(number_of, e) == id { return .Some(Mac.retain(e)) }
+    let out: Option<Ref> = .None
+    let status = each_ax_window(pid, { e, found => if found == id && out.is_none() { out = .Some(Mac.retain(e)) } })
+    busy = status == AX_NO_ANSWER
+    if status != AX_OK || out.is_some() || number_of == 0 { return out }
+    let .Some(app) = Mac.ax_app(pid) else { return .None }
+    defer Mac.release(app)
+    let _ = Mac.ax_timeout(app, AX_TIMEOUT)
+    // The main one it names wherever that is.
+    if ax(app, "AXMainWindow") is .Some(e) {
+        let _ = Mac.ax_timeout(e, AX_TIMEOUT)
+        if ax_number(number_of, e) == id { return .Some(e) }
+        Mac.release(e)
+    }
+    // An app numbers its elements from 1 on, and windows come early.
+    let make = private(c"_AXUIElementCreateWithRemoteToken")
+    let end = std.perf.now_ns() + SEARCH
+    let n: u32 = 0
+    while make != 0 && std.perf.now_ns() < end {
+        n += 1
+        let token = Mac.data(0, ax_token(pid, n), 20)
+        defer Mac.release(token)
+        let .Some(e) = SkyLight.ax_from_token(make, token) else { continue }
+        let _ = Mac.ax_timeout(e, AX_TIMEOUT)
+        // A button answers with the number of its window.
+        if ax_number(number_of, e) == id && ax_string(e, "AXRole") == "AXWindow" { return .Some(e) }
+        Mac.release(e)
+    }
+    .None
+}
+
+/// Element `n` of an app, as Accessibility writes it down: the process, "coco", and the number.
+fn ax_token(pid: i32, n: u32) -> [u8; 20] {
+    let t: [u8; 20] = [0; 20]
+    for (at, word) in [(0u64, pid.to_u32()), (8, 0x636f636f), (12, n)] { for i in 0..4u64 { t[at + i] = (word >> (i.to_u32() * 8) & 0xff).to_u8() } }
+    t
+}
+
+/// Those on screen come first and front to back, as Accessibility lists them, so that windows that look the same keep
+/// their own numbers.
+fn server_windows(pid: i32) -> Vec<Win> needs { Mac } {
+    let out: Vec<Win> = []
+    for options in [ONLY_VISIBLE | EXCLUDE_DESKTOP, EXCLUDE_DESKTOP] {
+        let .Some(list) = Mac.window_list(options, 0) else { continue }
+        defer Mac.release(list)
+        for i in 0..Mac.count(list) { if number(Mac.at(list, i), "kCGWindowOwnerPID") == pid.to_i64() { out.push(read_window(Mac.at(list, i))) } }
+    }
+    out
+}
+
+pub struct Memory {
+    known: Map<u32, Known> = Map.new()
+    elements: Map<u32, Ref> = Map.new()
+    answered: Set<i32> = Set.new()
+    hung: Map<i32, u64> = Map.new()
+    regular: Map<i32, bool> = Map.new()
+}
+
+fn Memory.ask(mut m: Memory, pid: i32) needs { Private } {
+    let start = std.perf.now_ns()
+    if m.hung.get_cloned(pid) is .Some(until) && start < until { return }
+    let found: Vec<(u32, Known)> = []
+    let elements: Vec<(u32, Ref)> = []
+    let ask_full = !knows_fullscreen()
+    let status = each_ax_window(pid) { e, id =>
+        found.push((id, Known { pid, title: ax_string(e, "AXTitle"), subrole: ax_string(e, "AXSubrole"), minimized: ax_bool(e, "AXMinimized") ?? false, fullscreen: ask_full && (ax_bool(e, "AXFullScreen") ?? false) }))
+        elements.push((id, Mac.retain(e)))
+    }
+    for (id, e) in elements {
+        if m.elements.remove(id) is .Some(old) { Mac.release(old) }
+        m.elements.insert(id, e)
+    }
+    let now = std.perf.now_ns()
+    let slow = now - start >= PATIENCE
+    if status == AX_REFUSED || slow { m.hung.insert(pid, now + HUNG_FOR) }
+    if slow { found.retain { f => !f.1.subrole.is_empty() } }
+    m.learn(pid, move found, status == AX_OK)
+}
+
+fn Memory.learn(mut m: Memory, pid: i32, move found: Vec<(u32, Known)>, all: bool) {
+    if all {
+        let _ = m.answered.insert(pid)
+        let before = [id for id in m.known.keys_view()]
+        for id in before {
+            if m.known.get_cloned(id) is .Some(k) && k.pid == pid { m.known.insert(id, Known { listed: false, minimized: false, ..k }) }
+        }
+    } else { let _ = m.answered.remove(pid) }
+    for (id, k) in move found { m.known.insert(id, move k) }
+}
+
+fn Memory.prune(mut m: Memory, alive: Set<u32>) needs { Mac } {
+    let gone = [id for id in m.known.keys_view() if !alive.contains(id)]
+    for id in gone {
+        let _ = m.known.remove(id)
+        if m.elements.remove(id) is .Some(e) { Mac.release(e) }
+    }
+}
+
+@derive(Copy) struct Spaces { connection: u32, of: u64, kind: u64 }
+
+fn spaces() -> Option<Spaces> needs { Private } {
+    let connection = either(c"CGSMainConnectionID", c"SLSMainConnectionID")
+    let (of, kind) = (either(c"CGSCopySpacesForWindows", c"SLSCopySpacesForWindows"), either(c"CGSSpaceGetType", c"SLSSpaceGetType"))
+    if connection == 0 || of == 0 { .None } else { .Some(Spaces { connection: SkyLight.connection(connection), of, kind }) }
+}
+
+fn knows_fullscreen() -> bool needs { Private } { if spaces() is .Some(s) { s.kind != 0 } else { false } }
+
+fn space_of(s: Spaces, mask: i32, id: u32) -> (u64, u64) needs { Private } {
+    let ids = Mac.array_of(Mac.ns_array(), Mac.number_int(Mac.ns_number(), id.to_i64()))
+    let .Some(spaces) = SkyLight.spaces_of(s.of, s.connection, mask, ids) else { return (0, 0) }
+    defer Mac.release(spaces)
+    let n = Mac.count(spaces)
+    (if n > 0 { Mac.int(Mac.at(spaces, 0)).to_u64() } else { 0 }, n)
+}
+
+fn server_rows(list: Ref, connection: u32) -> Map<u32, Row> needs { Private } {
+    let out: Map<u32, Row> = Map.new()
+    let (ask, rows, next, id) = (private(c"SLSWindowQueryWindows"), private(c"SLSWindowQueryResultCopyWindows"), private(c"SLSWindowIteratorAdvance"), private(c"SLSWindowIteratorGetWindowID"))
+    let (tags, state, spaces, kinds) = (private(c"SLSWindowIteratorGetTags"), private(c"SLSWindowIteratorGetAttributes"), private(c"SLSWindowIteratorGetSpaceAttributes"), private(c"SLSWindowIteratorGetSpaceTypeMask"))
+    let parent = private(c"SLSWindowIteratorGetParentID")
+    // It answers nothing for more than 5460 windows, and with others for none.
+    let calls: Vec<u64> = [ask, rows, next, id, tags, state, spaces, kinds, parent]
+    if calls.contains(0) || Mac.count(list) == 0 { return out }
+    let ids = with_ns("kCGWindowNumber") { key => Mac.each(list, key) }
+    let .Some(q) = SkyLight.query(ask, connection, ids, 0) else { return out }
+    defer Mac.release(q)
+    let .Some(r) = SkyLight.rows(rows, q) else { return out }
+    defer Mac.release(r)
+    while SkyLight.next_row(next, r) {
+        out.insert(SkyLight.row_u32(id, r), Row { tags: SkyLight.row_u64(tags, r), state: SkyLight.row_u64(state, r), spaces: SkyLight.row_u64(spaces, r), kinds: SkyLight.row_u64(kinds, r), parent: SkyLight.row_u32(parent, r) })
+    }
+    out
+}
+
+fn shown_anywhere() -> Set<u32> needs { Mac } {
+    let out: Set<u32> = Set.new()
+    let .Some(ids) = Mac.shown_windows(Mac.ns_window(), ALL_APPLICATIONS | ALL_SPACES_TOO) else { return out }
+    for i in 0..Mac.count(ids) { let _ = out.insert(Mac.int(Mac.at(ids, i)).to_u32()) }
+    out
+}
+
+fn read_window(d: Ref) -> Win needs { Mac } {
+    let r = objc.CgRect.zero()
+    if field(d, "kCGWindowBounds") is .Some(b) { let _ = Mac.rect_of(b, mut r) }
+    Win {
+        id: number(d, "kCGWindowNumber").to_u32()
+        pid: number(d, "kCGWindowOwnerPID").to_i32()
+        app: string(field(d, "kCGWindowOwnerName"))
+        title: string(field(d, "kCGWindowName"))
+        x: r.origin.x
+        y: r.origin.y
+        width: r.size.width
+        height: r.size.height
+        layer: number(d, "kCGWindowLayer")
+        alpha: if field(d, "kCGWindowAlpha") is .Some(a) { Mac.double(a) } else { 1.0 }
+        onscreen: number(d, "kCGWindowIsOnscreen") != 0
+    }
+}
+
+/// The list of all windows is in no order.
+fn front_to_back() -> Vec<u32> needs { Mac } {
+    let .Some(ids) = Mac.window_ids(ONLY_VISIBLE | EXCLUDE_DESKTOP, 0) else { return [] }
+    defer Mac.release(ids)
+    [Mac.id_at(ids, i.to_i64()).to_u32() for i in 0..Mac.count(ids)]
+}
+
+fn scan(mut m: Memory, mut recents: Vec<u32>, own: i32) -> Vec<Win> needs { Private } {
+    let .Some(list) = Mac.window_list(EXCLUDE_DESKTOP, 0) else { return [] }
+    defer Mac.release(list)
+    let calls = spaces()
+    let shown = if calls is .None { shown_anywhere() } else { Set.new() }
+    let rows = if calls is .Some(c) { server_rows(list, c.connection) } else { Map.new() }
+    let hidden_apps: Map<i32, bool> = Map.new()
+    let alive: Set<u32> = Set.new()
+    let asked: Set<i32> = Set.new()
+    let found: Vec<Win> = []
+    for i in 0..Mac.count(list) {
+        let d = Mac.at(list, i)
+        if number(d, "kCGWindowLayer") != 0 { continue }
+        let w = read_window(d)
+        let _ = alive.insert(w.id)
+        if w.pid == own || !plausible(w) { continue }
+        if !m.regular.contains(w.pid) { m.regular.insert(w.pid, if running(w.pid) is .Some(app) { Mac.app_policy(app) == 0 } else { false }) }
+        w.regular = m.regular.get_cloned(w.pid) ?? false
+        if !w.onscreen && !hidden_apps.contains(w.pid) { hidden_apps.insert(w.pid, if running(w.pid) is .Some(app) { Mac.app_hidden(app) } else { false }) }
+        w.hidden = !w.onscreen && (hidden_apps.get_cloned(w.pid) ?? false)
+        let row = rows.get_cloned(w.id)
+        if row is .Some(r) { w.note(r) }
+        let row_tells = if row is .Some(r) { r.kinds <= 1 } else { false }
+        if !row_tells && calls is .Some(c) {
+            let (space, spaces) = space_of(c, if w.onscreen { ALL_SPACES } else { OTHER_SPACES }, w.id)
+            w.elsewhere = !w.onscreen && spaces > 0
+            // A window that is on every Space is on that of a full screen window too.
+            w.fullscreen = c.kind != 0 && spaces == 1 && SkyLight.space_kind(c.kind, c.connection, space) == FULLSCREEN
+        } else if !row_tells { w.elsewhere = !w.onscreen && shown.contains(w.id) }
+        let doubt = if m.known.get_view(w.id) is .Some(k) { row is .None && !w.onscreen && !w.elsewhere && k.listed && !k.minimized && !w.hidden }
+            else { w.onscreen || !m.answered.contains(w.pid) }
+        if doubt && !asked.contains(w.pid) {
+            let _ = asked.insert(w.pid)
+            m.ask(w.pid)
+        }
+        let known = m.known.get_cloned(w.id)
+        if known is .Some(k) {
+            if row is .None { w.minimized = k.minimized && !w.onscreen }
+            if k.fullscreen { w.fullscreen = true }
+            if w.title.is_empty() { w.title = k.title.clone() }
+        }
+        if switchable(w, known, m.answered.contains(w.pid)) { found.push(move w) }
+    }
+    m.prune(alive)
+    let visible = [id for id in front_to_back() if found.view_of().any { w => w.id == id }]
+    remember(mut recents, visible, [w.id for w in found if !visible.contains(w.id)])
+    found.sort_by { a, b => (recents.view_of().find_index { id => id == a.id } ?? 0).cmp(recents.view_of().find_index { id => id == b.id } ?? 0) }
+    found
+}
+
+fn running_apps() -> Vec<Running> needs { Mac } {
+    let out: Vec<Running> = []
+    let apps = Mac.running_all(Mac.shared_workspace(Mac.ns_workspace()))
+    for i in 0..Mac.count(apps) {
+        let app = Mac.at(apps, i)
+        if Mac.app_policy(app) != 0 { continue }
+        out.push(Running { pid: Mac.app_pid(app), name: string(Mac.app_name(app)), path: if Mac.app_url(app) is .Some(u) { string(Mac.url_path(u)) } else { "" } })
+    }
+    out
+}
+
+fn frontmost_pid() -> i32 needs { Mac } {
+    if Mac.frontmost(Mac.shared_workspace(Mac.ns_workspace())) is .Some(app) { Mac.app_pid(app) } else { 0 }
+}
+
+const USER_ASKED: u32 = 0x200
+
+const RECORD_LENGTH: u8 = 0xf8
+/// The upper four bytes of -1,000,000.0. The lower four are 0.
+const MINUS_A_MILLION: [(u64, u8); 4] = [(4, 0x80), (5, 0x84), (6, 0x2e), (7, 0xc1)]
+
+/// Tells the window server that a click went to window `id`, far outside of what the window shows. That
+/// makes it the key window of its app. The record is the one that yabai found.
+fn key_record(id: u32, kind: u8) -> [u8; 256] {
+    let r: [u8; 256] = [0; 256]
+    r[0x04] = RECORD_LENGTH
+    r[0x08] = kind
+    r[0x3a] = 0x10
+    for i in 0..4u64 { r[0x3c + i] = (id >> (i.to_u32() * 8) & 0xff).to_u8() }
+    for at in [0x10u64, 0x18, 0x20, 0x28] {
+        for (i, b) in MINUS_A_MILLION { r[at + i] = b }
+    }
+    r
+}
+
+const LEFT_DOWN: u8 = 1
+const LEFT_UP: u8 = 2
+
+/// Brings one window to the front, and only that one. macOS lets no program do so that is not active itself,
+/// except with two private calls.
+fn focus(w: Win, works: bool, known: Option<Ref>) needs { Private } {
+    if w.windowless { return reopen(w.pid) }
+    let .Some(app) = running(w.pid) else { return }
+    if w.hidden { let _ = Mac.app_unhide(app) }
+    let busy = false
+    if w.minimized && find_element(w.id, w.pid, known, mut busy) is .Some(e) {
+        set_bool(e, "AXMinimized", false)
+        Mac.release(e)
+    }
+    let (process, now) = (Psn {}, Psn {})
+    let (front, post, get) = (private(c"_SLPSSetFrontProcessWithOptions"), private(c"SLPSPostEventRecordTo"), private(c"GetFrontProcess"))
+    // Never the first without the second: its app would be in front and none of its windows get the keys.
+    if works && front != 0 && post != 0 && process_of(w.pid, mut process) {
+        let status = SkyLight.to_front(front, mut process, w.id, USER_ASKED)
+        for kind in [LEFT_DOWN, LEFT_UP] {
+            let record = key_record(w.id, kind)
+            let _ = SkyLight.post(post, mut process, mut record)
+        }
+        if status == 0 && (get == 0 || (SkyLight.front_process(get, mut now) == 0 && now == process)) { return }
+    }
+    // The public way. It brings the window that its app has in front, so not one of another Space.
+    raise(w, known)
+    let _ = Mac.app_activate(app, 0)
+}
+
+/// The call for it is public, but Apple gave it up long ago.
+fn process_of(pid: i32, mut out: Psn) -> bool needs { Private } {
+    let f = private(c"GetProcessForPID")
+    f != 0 && SkyLight.process(f, pid, mut out) == 0
+}
+
+fn reopen(pid: i32) needs { Mac } {
+    let .Some(app) = running(pid) else { return }
+    if Mac.app_hidden(app) { let _ = Mac.app_unhide(app) }
+    if Mac.app_url(app) is .Some(url) { Mac.open_app(Mac.shared_workspace(Mac.ns_workspace()), url, Mac.open_config(Mac.ns_open()), 0) }
+}
+
+/// Makes the first switch as fast as the next, by sending a click to nobody. macOS takes 50 ms for the first.
+fn warm_up() -> bool needs { Private } {
+    let process = Psn {}
+    let post = private(c"SLPSPostEventRecordTo")
+    if post == 0 || !process_of(Mac.pid(), mut process) { return false }
+    let record = key_record(0, LEFT_UP)
+    SkyLight.post(post, mut process, mut record) == 0
+}
+
+/// An app that rests answers late, so nothing waits for this. Some say that they cannot, and do it.
+fn raise(w: Win, known: Option<Ref>) needs { Private } {
+    if w.windowless { return }
+    if known is .Some(e) && with_ns("AXRaise", { action => Mac.ax_do(e, action) }) != AX_GONE { return }
+    let busy = false
+    let .Some(e) = find_element(w.id, w.pid, .None, mut busy) else { return }
+    let _ = with_ns("AXRaise") { action => Mac.ax_do(e, action) }
+    Mac.release(e)
+}
+
+/// `Busy` is an app that did not answer in time. macOS keeps one so for half a second when it closes the window in use.
+@derive(Copy, Eq, Show) enum Answer { Yes, No, Busy }
+
+fn act(w: Win, deed: Deed, known: Option<Ref>) -> Answer needs { Private } {
+    if deed is .Quit | .Hide {
+        let .Some(app) = running(w.pid) else { return .No }
+        let _ = if deed is .Quit { Mac.app_quit(app) } else if Mac.app_hidden(app) { Mac.app_unhide(app) } else { Mac.app_hide(app) }
+        return .Yes
+    }
+    let busy = false
+    let .Some(found) = find_element(w.id, w.pid, known, mut busy) else { return if busy { .Busy } else { .No } }
+    defer Mac.release(found)
+    match deed {
+        .Close => {
+            let raw: u64 = 0
+            let status = with_ns("AXCloseButton") { key => Mac.ax_get(found, key, mut raw) }
+            if status == AX_NO_ANSWER { return .Busy }
+            if status != AX_OK || raw == 0 { return .No }
+            let button = Ref { raw }
+            defer Mac.release(button)
+            // The app may ask whether to save before it answers.
+            let _ = Mac.ax_timeout(button, AX_TIMEOUT)
+            if !is_of(button, w.pid) { return .No }
+            let _ = with_ns("AXPress") { action => Mac.ax_do(button, action) }
+        }
+        .Minimize => toggle(found, "AXMinimized")
+        // That would take the user to the other Space.
+        _ => if !w.elsewhere { toggle(found, "AXFullScreen") }
+    }
+    .Yes
+}
+
+fn toggle(e: Ref, name: str) needs { Mac } { if ax_bool(e, name) is .Some(on) { set_bool(e, name, !on) } }
+
+fn set_bool(e: Ref, name: str, on: bool) needs { Mac } {
+    let _ = with_ns(name) { key => Mac.ax_set(e, key, Mac.number_bool(Mac.ns_number(), on)) }
+}

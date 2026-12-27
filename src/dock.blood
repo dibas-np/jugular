@@ -1,0 +1,226 @@
+/// The Dock tells Accessibility which icon the pointer is on, so nothing here watches the pointer until a preview shows.
+namespace jugular
+
+const DOCK_BUNDLE: str = "com.apple.dock"
+const DOCK_TICK: f64 = 0.03
+const GRACE: u64 = 300_000_000
+const REACH: f64 = 10.0
+const AIM: u64 = 120_000_000
+const WARM: u64 = 500_000_000
+const SLIDE: u64 = 500_000_000
+const SWEEP: u64 = 40_000_000
+
+pub struct Dock {
+    pid: i32 = 0
+    observer: Option<Ref> = .None
+    list: Option<Ref> = .None
+    over: Option<(i32, Tile)> = .None
+    due: u64 = 0
+    icon: Tile = Tile { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    settles: u64 = 0
+    away: Option<u64> = .None
+    last: Option<(f64, f64)> = .None
+    aimed: u64 = 0
+    seen: u64 = 0
+    warm: bool = false
+    pressed: Option<(i32, Tile)> = .None
+}
+
+@derive(Copy, Eq, Show) enum Step { Wait, Stop, Preview { pid: i32 }, End }
+
+fn Dock.point(mut d: Dock, over: Option<(i32, Tile)>, p: (f64, f64), now: u64, delay: u64) {
+    if d.pressed is .Some(i) {
+        let other = if over is .Some(o) { o.0 != i.0 } else { false }
+        if !other && i.1.has(p.0, p.1) { return }
+        d.pressed = .None
+    }
+    d.over = over
+    d.due = now + (if d.seen > 0 && now - d.seen < WARM { std.num.min(SWEEP, delay) } else { delay })
+}
+
+fn Dock.step(mut d: Dock, shown: Option<(i32, Tile)>, p: (f64, f64), down: bool, now: u64) -> Step {
+    let on_panel = if shown is .Some(s) { s.1.grown(REACH).has(p.0, p.1) } else { false }
+    if shown is .Some(s) {
+        d.seen = now
+        if d.last is .Some(l) && heads_for(l, p, s.1) { d.aimed = now }
+    }
+    d.last = .Some(p)
+    if down && !on_panel {
+        if d.over is .Some(_) { d.pressed = std.mem.replace(mut d.over, .None) }
+        return if shown is .Some(_) { .End } else { .Stop }
+    }
+    let same = if shown is .Some(s) && d.over is .Some(o) { s.0 == o.0 } else { false }
+    if d.over is .Some(o) && !same {
+        let aims = shown is .Some(_) && now - d.aimed < AIM
+        return if now >= d.due && !aims { .Preview { pid: o.0 } } else { .Wait }
+    }
+    if shown is .None { return .Stop }
+    if same || on_panel {
+        d.away = .None
+        return .Wait
+    }
+    let since = d.away ?? now
+    d.away = .Some(since)
+    if now - since > GRACE { .End } else { .Wait }
+}
+
+fn watch_dock(slot: u64) needs { Mac } {
+    let (wants, old) = with(slot) { mut a => (a.config.dock, a.dock.pid) }
+    let docks = with_ns(DOCK_BUNDLE) { id => Mac.running_named(Mac.ns_running(), id) }
+    let pid: i32 = if wants && Mac.count(docks) > 0 { Mac.app_pid(Mac.at(docks, 0)) } else { 0 }
+    if pid == old { return }
+    let gone = with(slot) { mut a => std.mem.replace(mut a.dock, Dock {}) }
+    if gone.observer is .Some(o) {
+        with_ns("kCFRunLoopDefaultMode") { mode => Mac.loop_remove(Mac.loop_main(), Mac.ax_source(o), mode) }
+        Mac.release(o)
+    }
+    if gone.list is .Some(l) { Mac.release(l) }
+    if pid == 0 { return }
+    let .Some(app) = Mac.ax_app(pid) else { return }
+    defer Mac.release(app)
+    let _ = Mac.ax_timeout(app, AX_TIMEOUT)
+    let .Some(children) = ax(app, "AXChildren") else { return }
+    defer Mac.release(children)
+    let handle: u64 = 0
+    if Mac.count(children) == 0 || Mac.ax_observer(pid, Mac.on_dock(), mut handle) != 0 || handle == 0 { return }
+    let (list, observer) = (Mac.retain(Mac.at(children, 0)), Ref { raw: handle })
+    let _ = Mac.ax_timeout(list, AX_TIMEOUT)
+    if with_ns("AXSelectedChildrenChanged", { name => Mac.ax_observe(observer, list, name, slot) }) != AX_OK {
+        Mac.release(list)
+        return Mac.release(observer)
+    }
+    with_ns("kCFRunLoopDefaultMode") { mode => Mac.loop_add(Mac.loop_main(), Mac.ax_source(observer), mode) }
+    with(slot) { mut a => a.dock = Dock { pid, observer: .Some(observer), list: .Some(list) } }
+}
+
+fn dock_app(list: Ref) -> Option<(i32, Tile)> needs { Mac } {
+    let .Some(chosen) = ax(list, "AXSelectedChildren") else { return .None }
+    defer Mac.release(chosen)
+    if Mac.count(chosen) == 0 { return .None }
+    let item = Mac.at(chosen, 0)
+    let _ = Mac.ax_timeout(item, AX_TIMEOUT)
+    if ax_string(item, "AXSubrole") != "AXApplicationDockItem" { return .None }
+    let .Some(url) = ax(item, "AXURL") else { return .None }
+    defer Mac.release(url)
+    let path = string(Mac.url_path(url))
+    let apps = Mac.running_all(Mac.shared_workspace(Mac.ns_workspace()))
+    for i in 0..Mac.count(apps) {
+        let app = Mac.at(apps, i)
+        if Mac.app_url(app) is .Some(u) && string(Mac.url_path(u)) == path { return .Some((Mac.app_pid(app), ax_frame(item))) }
+    }
+    .None
+}
+
+fn dock_labels(running: Vec<Running>) -> Map<i32, str> needs { Mac } {
+    let out: Map<i32, str> = Map.new()
+    let docks = with_ns(DOCK_BUNDLE) { id => Mac.running_named(Mac.ns_running(), id) }
+    if Mac.count(docks) == 0 { return out }
+    let .Some(dock) = Mac.ax_app(Mac.app_pid(Mac.at(docks, 0))) else { return out }
+    defer Mac.release(dock)
+    let _ = Mac.ax_timeout(dock, AX_TIMEOUT)
+    let .Some(lists) = ax(dock, "AXChildren") else { return out }
+    defer Mac.release(lists)
+    if Mac.count(lists) == 0 { return out }
+    let _ = Mac.ax_timeout(Mac.at(lists, 0), AX_TIMEOUT)
+    let .Some(icons) = ax(Mac.at(lists, 0), "AXChildren") else { return out }
+    defer Mac.release(icons)
+    let end = std.perf.now_ns() + PATIENCE
+    for i in 0..Mac.count(icons) {
+        if std.perf.now_ns() > end { break }
+        let icon = Mac.at(icons, i)
+        let _ = Mac.ax_timeout(icon, AX_TIMEOUT)
+        let label = ax_string(icon, "AXStatusLabel")
+        if label.is_empty() { continue }
+        let .Some(url) = ax(icon, "AXURL") else { continue }
+        let path = string(Mac.url_path(url))
+        Mac.release(url)
+        for r in running { if r.path == path { out.insert(r.pid, label.clone()) } }
+    }
+    out
+}
+
+fn ax_frame(e: Ref) -> Tile needs { Mac } {
+    let (at, size) = (objc.CgPoint.zero(), objc.CgSize.zero())
+    if ax(e, "AXPosition") is .Some(v) {
+        let _ = Mac.ax_point(v, AX_POINT, mut at)
+        Mac.release(v)
+    }
+    if ax(e, "AXSize") is .Some(v) {
+        let _ = Mac.ax_size(v, AX_SIZE, mut size)
+        Mac.release(v)
+    }
+    Tile { x: at.x, y: at.y, w: size.width, h: size.height }
+}
+
+@c_fn("jugular_dock")
+pub fn on_dock(observer: u64, element: u64, name: u64, slot: u64) {
+    provide { Mac } {
+        pooled() {
+            let (list, busy) = with(slot) { mut a => (a.dock.list, !(a.switcher.phase is .Idle) && a.switcher.mode is .Keys) }
+            let .Some(list) = list else { return }
+            if busy { return }
+            let (over, p) = (dock_app(list), pointer())
+            let now = std.perf.now_ns()
+            let starts = with(slot) { mut a =>
+                a.dock.point(over, (p.x, p.y), now, a.config.dock_delay)
+                a.dock.over.is_some() && a.timer is .None
+            }
+            if starts { start_timer(slot, DOCK_TICK) }
+        }
+    }
+}
+
+fn dock_tick(slot: u64) needs { All } {
+    let now = std.perf.now_ns()
+    let (p, down) = (pointer(), Mac.buttons_down(Mac.ns_event()) != 0)
+    let step = with(slot) { mut a =>
+        let shown: Option<(i32, Tile)> = if a.switcher.phase is .Shown { .Some((a.front, a.frame)) } else { .None }
+        a.dock.step(shown, (p.x, p.y), down, now)
+    }
+    match step {
+        .Wait => follow_icon(slot, now)
+        .Stop => stop_timer(slot)
+        .Preview { pid } => preview(slot, pid)
+        .End => close(slot)
+    }
+}
+
+fn follow_icon(slot: u64, now: u64) needs { Mac } {
+    let list = with(slot) { mut a => if a.switcher.phase is .Shown && now < a.dock.settles { a.dock.list } else { Option.None } }
+    let .Some(l) = list else { return }
+    let .Some(i) = dock_app(l) else { return }
+    let moved = with(slot) { mut a =>
+        if i.0 != a.front || i.1 == a.dock.icon { return false }
+        a.dock.icon = i.1
+        a.dock.over = .Some(i)
+        true
+    }
+    if moved { place(slot) }
+}
+
+fn preview(slot: u64, pid: i32) needs { All } {
+    look(slot, [pid])
+    let list = with(slot) { mut a => a.dock.list }
+    let icon: Option<(i32, Tile)> = if list is .Some(l) { dock_app(l) } else { .None }
+    let (area, scale) = pointer_screen(false)
+    let now = std.perf.now_ns()
+    let n = with(slot) { mut a =>
+        a.dock.warm = a.dock.seen > 0 && now - a.dock.seen < WARM
+        let place: Option<(i32, Tile)> = if icon is .Some(_) { icon } else { a.dock.over }
+        if place is .Some(i) { a.dock.icon = i.1 }
+        a.dock.settles = now + SLIDE
+        a.dock.away = .None
+        a.asked = Set.new()
+        a.screen = area
+        a.scale = scale
+        a.typed = ""
+        a.front = pid
+        a.switcher.preview(0)
+        a.choose()
+        a.switcher.preview(a.wins.len())
+        a.wins.len()
+    }
+    if n > 0 { return show(slot) }
+    with(slot) { mut a => a.dock.over = .None }
+    close(slot)
+}

@@ -1,0 +1,284 @@
+namespace jugular
+
+/// GitHub answers this with the address of the newest release. Its API would allow 60 questions an hour for all who share an internet address.
+const NEWEST: str = "https://github.com/dibas-np/jugular/releases/latest"
+const FILES: str = "https://github.com/dibas-np/jugular/releases/download"
+const SECURE: str = "=https"
+const SIGNER: str = "anchor apple generic and identifier \"com.dibas.Jugular\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"CA89X9954L\""
+const STAGING: str = ".Jugular-update"
+
+const SOON_AFTER_START: f64 = 10.0
+const HOUR: f64 = 3600.0
+const DAY: i64 = 86_400
+
+@derive(Copy, Eq, Show) pub enum Update { Unknown, Looking, Current, Ready, Manual, Unsigned, Failed }
+
+/// NSTask gives the number of a signal in the same place, and those go up to 31.
+const EXIT_READY: u8 = 40
+const EXIT_CURRENT: u8 = 41
+const EXIT_MANUAL: u8 = 42
+const EXIT_UNSIGNED: u8 = 43
+const EXIT_FAILED: u8 = 1
+
+fn outcome(status: i32) -> Update {
+    if status == EXIT_READY.to_i32() { .Ready }
+    else if status == EXIT_CURRENT.to_i32() { .Current }
+    else if status == EXIT_MANUAL.to_i32() { .Manual }
+    else if status == EXIT_UNSIGNED.to_i32() { .Unsigned }
+    else { .Failed }
+}
+
+@derive(Copy, Eq, Show) struct Version { major: u64, minor: u64, patch: u64 }
+
+fn read_version(text: str) -> Option<Version> {
+    let parts = text.split(".")
+    if parts.len() != 3 { return .None }
+    let numbers: Vec<u64> = []
+    for part in parts {
+        if part.is_empty() || part.len() > 6 || !std.bytes.of_str(part).view_of().all({ b => b >= '0' && b <= '9' }) { return .None }
+        numbers.push(std.num.parse_u64(part) ?? 0)
+    }
+    .Some(Version { major: numbers[0], minor: numbers[1], patch: numbers[2] })
+}
+
+fn Version.text(v: Version) -> str { "${v.major}.${v.minor}.${v.patch}" }
+
+fn Version.beats(a: Version, b: Version) -> bool {
+    if a.major != b.major { a.major > b.major } else if a.minor != b.minor { a.minor > b.minor } else { a.patch > b.patch }
+}
+
+fn read_newest(address: str) -> Option<Version> {
+    let parts = address.split("/releases/tag/v")
+    if parts.len() == 2 { read_version(parts[1]) } else { .None }
+}
+
+fn installed_app() -> str needs { Mac } { string(Mac.url_path(Mac.bundle_url(Mac.main_bundle(Mac.ns_bundle())))) }
+
+fn beside_app(app: str) -> str {
+    let parts = app.split("/")
+    "${std.text.join(parts.slice(0, parts.len() - 1), "/")}/$STAGING"
+}
+
+fn info_of(app: str, key: str) -> str needs { Mac } {
+    let read = with_ns("$app/Contents/Info.plist") { p => Mac.dictionary_file(Mac.ns_dictionary(), p) }
+    let .Some(info) = read else { return "" }
+    string(with_ns(key) { k => Mac.get(info, k) })
+}
+
+fn version_of(app: str) -> Option<Version> needs { Mac } { read_version(info_of(app, "CFBundleShortVersionString")) }
+
+fn runs_here(app: str) -> bool needs { Mac } {
+    let parts = info_of(app, "LSMinimumSystemVersion").split(".")
+    if parts.len() < 2 { return false }
+    at_least(macos(), std.num.parse_i64(parts[0]) ?? 999, std.num.parse_i64(parts[1]) ?? 999)
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
+
+fn is_signed(app: str, rule: str) -> bool needs { Mac } {
+    let (code, wants): (u64, u64) = (0, 0)
+    let found = with_ns(app) { p => Mac.code_at(Mac.file_url(Mac.ns_url(), p), 0, mut code) }
+    if found != 0 { return false }
+    defer Mac.release(Ref { raw: code })
+    let understood = with_ns(rule) { r => Mac.requirement(r, 0, mut wants) }
+    if understood != 0 { return false }
+    defer Mac.release(Ref { raw: wants })
+    Mac.check_code(Ref { raw: code }, ALL_ARCHITECTURES | NESTED_CODE | STRICT | NO_OUTSIDE_LINKS, Ref { raw: wants }) == 0
+}
+
+/// A link would pass the check of its signature, and lead elsewhere once it has moved.
+fn is_newer_release(app: str, than: str) -> bool needs { Mac, std.sys.Fs } {
+    if !is_folder(app) || !is_signed(app, "$SIGNER and notarized") { return false }
+    let (.Some(new), .Some(old)) = (version_of(app), version_of(than)) else { return false }
+    new.beats(old)
+}
+
+fn may_write(path: str) -> bool needs { Mac } { with_ns(path) { p => Mac.may_write(Mac.files(Mac.ns_files()), p) } }
+
+/// Runs a program of macOS to its end. Answers what it wrote, or nil if it failed.
+fn run_tool(path: str, words: Vec<str>) -> Option<str> needs { Mac } {
+    let task = Mac.new(Mac.ns_task())
+    defer Mac.release(task)
+    with_ns(path) { p => Mac.set_program(task, Mac.file_url(Mac.ns_url(), p)) }
+    let list = Mac.array(Mac.ns_mutable_array())
+    for word in words { with_ns(word) { w => Mac.add_object(list, w) } }
+    Mac.set_arguments(task, list)
+    let pipe = Mac.pipe(Mac.ns_pipe())
+    Mac.set_output(task, pipe)
+    if !Mac.launch(task, 0) { return .None }
+    let text = Mac.string_data(Mac.alloc(Mac.ns_string()), Mac.read_all(Mac.reading_end(pipe)), UTF8)
+    Mac.wait(task)
+    if text is .Some(t) { let _ = Mac.release_later(t) }
+    if Mac.exit_status(task) == 0 { .Some(string(text)) } else { .None }
+}
+
+fn fetch(url: str, seconds: str, most: str, more: Vec<str>) -> Option<str> needs { Mac } {
+    // -q comes first, or curl reads the user's ~/.curlrc.
+    let words: Vec<str> = ["-q", "-fsS", "--proto", SECURE.clone(), "--max-time", seconds.clone(), "--max-filesize", most.clone()]
+    for word in more { words.push(word.clone()) }
+    words.push(url.clone())
+    run_tool("/usr/bin/curl", words)
+}
+
+fn download(version: Version, folder: str) -> bool needs { Mac, std.sys.Fs } {
+    discard(folder)
+    try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { .. } => return false }
+    let archive = "$folder/Jugular.zip"
+    fetch("$FILES/v${version.text()}/Jugular.zip", "600", "50000000", ["-L", "-o", archive.clone()]).is_some() && run_tool("/usr/bin/ditto", ["-x", "-k", archive.clone(), folder.clone()]).is_some()
+}
+
+fn discard(folder: str) needs { std.sys.Fs } { try { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } } catch { std.sys.IoError { .. } => {} } }
+
+/// `jugular --get-update`. A process of its own, so that the one that stays never goes online or waits for this.
+fn get_update() -> u8 needs { Mac, std.sys.Fs, std.sys.Stdio } {
+    let app = installed_app()
+    let .Some(mine) = version_of(app) else { return EXIT_UNSIGNED }
+    if !is_signed(app, SIGNER) {
+        say("jugular: this copy is not a release, so it does not update itself")
+        return EXIT_UNSIGNED
+    }
+    let .Some(newest) = read_newest(fetch(NEWEST, "60", "1000000", ["-o", "/dev/null", "-w", "%{redirect_url}"]) ?? "") else {
+        say("jugular: GitHub did not tell the newest version")
+        return EXIT_FAILED
+    }
+    if !newest.beats(mine) {
+        say("jugular: ${mine.text()} is up to date")
+        return EXIT_CURRENT
+    }
+    let folder = beside_app(app)
+    if !may_write(app) || !may_write(folder[0..folder.len() - STAGING.len - 1].clone()) {
+        say("jugular: ${newest.text()} is at $NEWEST")
+        return EXIT_MANUAL
+    }
+    if !download(newest, folder) || !is_newer_release("$folder/Jugular.app", app) {
+        discard(folder)
+        say("jugular: ${newest.text()} did not arrive intact")
+        return EXIT_FAILED
+    }
+    if !runs_here("$folder/Jugular.app") {
+        discard(folder)
+        say("jugular: ${newest.text()} needs a newer macOS")
+        return EXIT_CURRENT
+    }
+    say("jugular: ${newest.text()} is ready")
+    EXIT_READY
+}
+
+fn is_due(last: i64, now: i64) -> bool { now - last >= DAY || last > now }
+
+fn now_seconds() -> i64 needs { Mac } { Mac.absolute_time().to_i64() }
+
+fn look_for_update(slot: u64) needs { Mac } {
+    if with(slot, { mut a => a.update is .Looking }) { return }
+    let task = Mac.new(Mac.ns_task())
+    Mac.set_program(task, Mac.program_url(Mac.main_bundle(Mac.ns_bundle())))
+    with_ns("--get-update") { w => Mac.set_arguments(task, Mac.array_of(Mac.ns_array(), w)) }
+    let view = with(slot) { mut a => a.view }
+    with_ns("NSTaskDidTerminateNotification") { n => Mac.observe(Mac.default_center(Mac.ns_center()), view, Mac.selector(c"updated:"), n, .Some(task)) }
+    if !Mac.launch(task, 0) {
+        forget_helper(view, task)
+        return set_update(slot, .Failed)
+    }
+    with(slot) { mut a => a.helper = .Some(task) }
+    set_update(slot, .Looking)
+}
+
+fn forget_helper(view: Ref, task: Ref) needs { Mac } {
+    with_ns("NSTaskDidTerminateNotification") { n => Mac.stop_observing(Mac.default_center(Mac.ns_center()), view, n, .Some(task)) }
+    let _ = Mac.release_later(task)
+}
+
+@c_fn("jugular_updated")
+pub fn on_updated(view: Ref, cmd: objc.ObjcSel, notice: Ref) {
+    provide { std.Unsafe } { provide { Mac } {
+        let slot = slot_of(view)
+        let .Some(task) = Mac.notice_object(notice) else { return }
+        if slot == 0 { return }
+        let found = outcome(Mac.exit_status(task))
+        with(slot) { mut a => a.helper = .None }
+        forget_helper(view, task)
+        if !(found is .Failed) { remember_number("checked", now_seconds()) }
+        set_update(slot, found)
+    } }
+}
+
+@c_fn("jugular_updates")
+pub fn on_updates(view: Ref, cmd: objc.ObjcSel, timer: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        if slot == 0 { return }
+        later(HOUR, view, c"updates:")
+        pooled() { first_pictures(slot) }
+        if with(slot, { mut a => a.config.updates && !(a.update is .Ready) }) && is_due(remembered("checked"), now_seconds()) { look_for_update(slot) }
+    } }
+}
+
+fn exchange(a: str, b: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exchange(a, b)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Puts the update in the place of this app. It is checked again, because it may have waited there for days.
+fn install_update(slot: u64) -> bool needs { Mac, std.sys.Fs } {
+    if !with(slot, { mut a => a.update is .Ready }) { return false }
+    let app = installed_app()
+    let update = "${beside_app(app)}/Jugular.app"
+    let done = is_newer_release(update, app) && exchange(update, app)
+    let good = done && is_newer_release(app, update)
+    if done && !good { let _ = exchange(update, app) }
+    set_update(slot, if good { .Unknown } else { .Failed })
+    good
+}
+
+fn finish_updates(slot: u64) needs { Mac, std.sys.Fs } {
+    if with(slot, { mut a => a.helper }) is .Some(task) { Mac.stop_task(task) }
+    let _ = install_update(slot)
+    discard(beside_app(installed_app()))
+}
+
+fn update_button(update: Update) -> str {
+    match update {
+        .Unknown => "Check Now"
+        .Looking => "Looking…"
+        .Current => "Up to Date"
+        .Ready => "Restart to Update"
+        .Manual => "Download Update…"
+        .Unsigned => "Built from Source"
+        .Failed => "Failed. Try Again"
+    }
+}
+
+fn dress_update_button(button: Ref, update: Update) needs { Mac } {
+    with_ns(update_button(update)) { t => Mac.set_title(button, t) }
+    Mac.set_enabled(button, !(update is .Looking | .Unsigned))
+}
+
+fn own_version() -> str needs { Mac } { if version_of(installed_app()) is .Some(v) { v.text() } else { "" } }
+
+fn set_update(slot: u64, update: Update) needs { Mac } {
+    let (menu, window) = with(slot) { mut a =>
+        a.update = update
+        (a.menu, a.window)
+    }
+    if menu is .Some(item) && Mac.menu_of(item) is .Some(list) { show_update_item(list, update) }
+    if window is .Some(w) && Mac.view_with_tag(Mac.content_view(w), UPDATE) is .Some(button) { dress_update_button(button, update) }
+}
+
+fn show_update_item(list: Ref, update: Update) needs { Mac } {
+    let .Some(entry) = Mac.menu_item_with(list, UPDATE) else { return }
+    with_ns(update_button(update)) { t => Mac.set_title(entry, t) }
+    Mac.set_hidden(entry, !(update is .Ready | .Manual))
+}
+
+fn on_update_button(slot: u64) needs { Mac, std.sys.Fs } {
+    match with(slot, { mut a => a.update }) {
+        .Ready => if install_update(slot) { start_again(slot, false) }
+        .Manual => {
+            let page = with_ns(NEWEST) { t => Mac.url(Mac.ns_url(), t) }
+            if page is .Some(u) { let _ = Mac.open_url(Mac.shared_workspace(Mac.ns_workspace()), u) }
+        }
+        _ => look_for_update(slot)
+    }
+}

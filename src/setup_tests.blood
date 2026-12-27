@@ -1,0 +1,66 @@
+namespace jugular
+
+test "the setup opens until it is done, and again without the permission" {
+    assert first_page(0, false, false) == .Some(.Permissions) && first_page(3, false, true) == .Some(.Permissions)
+    assert first_page(1, true, false) == .Some(.Shortcut) && first_page(2, true, true) == .Some(.Shortcut)
+    assert first_page(3, true, true) == .None
+    assert first_page(0, true, true) == .None && first_page(0, true, false) == .Some(.Shortcut)
+}
+
+test "only the first page waits, and only for the permission to switch" {
+    assert !(Scene {}).may_go_on() && !(Scene { switching: .Asked, pictures: .Allowed }).may_go_on()
+    assert (Scene { switching: .Allowed }).may_go_on() && (Scene { page: .Shortcut }).may_go_on()
+    assert (Scene { switching: .Asked, blind: true }).may_go_on() && !(Scene { blind: true }).may_go_on() && !(Scene { switching: .Asked }).may_go_on()
+}
+
+test "a permission is missing, asked for, then allowed" {
+    assert access(.None, .Switching, false) == .Missing && access(.Some(.Pictures), .Switching, false) == .Missing
+    assert access(.Some(.Switching), .Switching, false) == .Asked && access(.Some(.Switching), .Switching, true) == .Allowed
+}
+
+test "the advice fits the version of macOS" {
+    assert at_least("Version 27.3 (Build 26D50)", 27, 3) && at_least("Version 28.0", 27, 3) && at_least("Version 27.10.1 (Build 1)", 27, 3)
+    assert !at_least("Version 27.2.1 (Build 26C99)", 27, 3) && !at_least("Version 15.6", 27, 3) && !at_least("", 27, 3)
+    assert advice(.Switching, "Version 27.3", .List).0.contains("+") && advice(.Switching, "Version 26.4", .List).0.contains("Drag")
+    assert advice(.Pictures, "Version 27.3", .List).0.contains("Drag") && advice(.Switching, "Version 27.3", .Files).0.contains("Drag")
+    assert advice(.Switching, "Version 27.3", .Sheet).0.contains("Override") && !advice(.Pictures, "Version 27.3", .Sheet).0.contains("Override")
+}
+
+test "the windows of System Settings tell what the user does" {
+    assert moment([0]) == .List && moment([]) == .List && moment([0, 0]) == .Sheet && moment([0, 8]) == .Files && moment([0, 0, 8]) == .Files
+}
+
+test "the help stands below System Settings, or where there is room" {
+    let screen = Tile { x: 0.0, y: 30.0, w: 1500.0, h: 900.0 }
+    let x = 300.0 + (750.0 - COACH_W) / 2.0
+    assert beside_settings(Tile { x: 300.0, y: 100.0, w: 750.0, h: 600.0 }, screen, COACH_H) == (x, 714.0)
+    assert beside_settings(Tile { x: 300.0, y: 300.0, w: 750.0, h: 620.0 }, screen, COACH_H) == (x, 300.0 - 14.0 - COACH_H)
+    assert beside_settings(Tile { x: -400.0, y: 40.0, w: 750.0, h: 880.0 }, screen, COACH_H).0 == 364.0
+    assert beside_settings(Tile { x: 700.0, y: 40.0, w: 750.0, h: 880.0 }, screen, COACH_H).0 == 700.0 - 14.0 - COACH_W
+    assert beside_settings(Tile { x: 20.0, y: 40.0, w: 1460.0, h: 880.0 }, screen, COACH_H).1 == 922.0 - COACH_H
+}
+
+test "the help keeps clear of a sheet that is taller than its window" {
+    let all = around(.Some(Tile { x: -1427.0, y: 12.0, w: 757.0, h: 663.0 }), Tile { x: -1318.0, y: 64.0, w: 540.0, h: 860.0 })
+    assert all == Tile { x: -1427.0, y: 12.0, w: 757.0, h: 912.0 }
+    let (x, y) = beside_settings(all, Tile { x: -1920.0, y: -43.0, w: 1920.0, h: 1055.0 }, COACH_H)
+    assert x >= all.x + all.w && y > -43.0
+}
+
+test "the app to drag shows only where something takes it" {
+    assert !takes_drops(.Switching, "Version 27.3", .List) && takes_drops(.Switching, "Version 27.3", .Files)
+    assert takes_drops(.Switching, "Version 26.4", .List) && takes_drops(.Pictures, "Version 27.3", .List)
+    assert !takes_drops(.Switching, "Version 27.3", .Sheet) && !takes_drops(.Pictures, "Version 27.3", .Sheet)
+}
+
+test "every setting has a tab, a name, and a title for each option" {
+    let n: u64 = 0
+    for tab in TABS { n += in_tab(tab).len() }
+    assert n == SETTINGS.len
+    let all = [s.clone() for s in SETTINGS]
+    for s in SHORTCUT { all.push(s.clone()) }
+    for s in EXCEPTION { all.push(s.clone()) }
+    for s in all {
+        assert !s.label.is_empty() && (!(s.kind is .Choice) || s.options.split("|").len() == s.titles.split("|").len())
+    }
+}

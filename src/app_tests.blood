@@ -1,0 +1,200 @@
+namespace jugular
+
+const HOME_ROW: [(u32, u32); 6] = [(0, 'a'), (13, 'w'), (12, 'q'), (46, 'm'), (3, 'f'), (4, 'h')]
+
+fn letters() -> Vec<(u32, u32)> { [k for k in HOME_ROW] }
+
+fn all_differ(keys: Vec<Key>) -> bool {
+    for i in 0..keys.len() {
+        for j in 0..i {
+            if (keys[i].id == keys[j].id && keys[i].code != keys[j].code) || (keys[i].code == keys[j].code && keys[i].mods == keys[j].mods) { return false }
+        }
+    }
+    true
+}
+
+test "every key has a meaning, and no two are the same" {
+    for hold in SHORTCUT[0].options.split("|") {
+        for search in [true, false] {
+            let keys = shortcut_keys(with_setting("hold", hold).shortcuts, letters())
+            for k in open_keys(letters(), mods(hold), search) { keys.push(k) }
+            assert all_differ(keys)
+            for k in keys { assert press_of(k.id, letters()).is_some() }
+        }
+    }
+    assert press_of(0, letters()) == .None && press_of(25, letters()) == .None && press_of(199, letters()) == .None && press_of(203, letters()) == .Some(.Give { input: .Tab { back: true, which: 1 } })
+}
+
+test "a letter types, and with one modifier more it acts" {
+    let keys = open_keys(letters(), Mods { flags: OPTION }, true)
+    let w = [k for k in keys if k.code == 13]
+    assert w.len() == 4
+    for k in w {
+        let wants: Press = if k.mods.flags & COMMAND == 0 { .Type { letter: 'w' } } else { .Give { input: .Key { deed: .Close } } }
+        assert press_of(k.id, letters()) == .Some(wants)
+    }
+    let acts = [k for k in open_keys(letters(), Mods { flags: COMMAND }, false) if k.code == 12]
+    assert acts.len() == 2 && press_of(acts[0].id, letters()) == .Some(.Give { input: .Key { deed: .Quit } })
+}
+
+test "no key that acts locks the screen" {
+    for hold in SHORTCUT[0].options.split("|") {
+        for search in [true, false] { for k in open_keys(letters(), mods(hold), search) { assert !(k.code == 12 && k.mods.flags == CONTROL | COMMAND && k.id < FIRST_LETTER) } }
+    }
+}
+
+test "with Shift still down the keys stay ours, but not those that take pictures of the screen" {
+    let some: Vec<(u32, u32)> = [(0, 'a'), (20, '3')]
+    let keys = open_keys(some, Mods { flags: COMMAND }, true)
+    for code in [36u32, 123, 0, KEY_SPACE, KEY_ERASE] { assert keys.view_of().any { k => k.code == code && k.mods.flags == COMMAND | SHIFT_FLAG } }
+    assert keys.view_of().any({ k => k.code == 20 }) && !keys.view_of().any({ k => k.code == 20 && k.mods.flags & SHIFT_FLAG != 0 })
+}
+
+test "only Command with Tab is the system's own" {
+    assert system_keys(with_setting("hold", "command").shortcuts) == [1, 2]
+    assert system_keys(with_setting("hold", "option").shortcuts).is_empty() && system_keys(with_setting("hold", "control+command").shortcuts).is_empty()
+    let added = Settings {}
+    added.add_shortcut()
+    assert set_in(SHORTCUT, mut added.shortcuts[0], "hold", "command") && set_in(SHORTCUT, mut added.shortcuts[0], "key", "tab")
+    assert system_keys(added.config().shortcuts) == [1, 2]
+    let kept = with_setting("hold", "command").shortcuts
+    spare_command(mut kept)
+    assert kept == with_setting("hold", "option").shortcuts
+    let both = with_setting("hold", "control+command").shortcuts
+    spare_command(mut both)
+    assert both == with_setting("hold", "control+command").shortcuts
+}
+
+test "what Jugular took from macOS survives a crash" {
+    assert from_bits(as_bits([1, 2])) == [1, 2]
+    assert from_bits(0).is_empty() && as_bits([1, 2]) == 6
+}
+
+test "of two shortcuts with the same keys the first counts, and a letter goes by the keyboard" {
+    let one = Shortcut { hold: Mods { flags: OPTION }, key: "w" }
+    let keys = shortcut_keys([one.clone(), one.clone(), Shortcut { key: "tab", ..one.clone() }, Shortcut { key: "z", ..one }], letters())
+    assert [(k.code, k.id) for k in keys] == [(13, 200), (13, 201), (48, 204), (48, 205)]
+}
+
+test "while the user searches, the letter of another shortcut is a letter" {
+    let a = app_with(3, false)
+    a.config.shortcuts.push(Shortcut { hold: Mods { flags: OPTION }, key: "w" })
+    let press: Press = .Give { input: .Tab { back: false, which: 2 } }
+    assert a.typed_instead(press) == press
+    a.switcher.begin(3, 1, false, 0, 0)
+    assert a.typed_instead(press) == .Type { letter: 'w' }
+    a.which = 2
+    assert a.typed_instead(press) == press
+    a.which = 0
+    a.config.shortcuts[2].hold = Mods { flags: CONTROL }
+    assert a.typed_instead(press) == press
+}
+
+test "a picture has the pixels its tile shows" {
+    let w = Win { id: 1, pid: 1, width: 1600.0, height: 1000.0 }
+    assert picture_size(w, 100.0, 2.0) == (320, 200)
+    assert picture_size(Win { id: 1, pid: 1, width: 4400.0, height: 1000.0 }, 100.0, 1.0) == (220, 50)
+}
+
+test "the click record names the window and a place outside of it" {
+    let r = key_record(0x01020304, LEFT_DOWN)
+    assert r[0x04] == 0xf8 && r[0x08] == 1 && r[0x3a] == 0x10
+    assert r[0x3c] == 4 && r[0x3d] == 3 && r[0x3e] == 2 && r[0x3f] == 1
+    for at in [0x10u64, 0x18, 0x20, 0x28] {
+        let bits: u64 = 0
+        for i in 0..8u64 { bits |= r[at + i].to_u64() << (i.to_u32() * 8) }
+        assert bits == 0xC12E_8480_0000_0000
+    }
+    assert key_record(7, LEFT_UP)[0x08] == 2
+}
+
+test "a quick tap goes to the last used window, whatever the order" {
+    for order in [Order.Recent, .Title, .App] {
+        let a = app_with(0, false)
+        a.config.order = order
+        a.front = 1
+        for (id, title) in [(1u32, "Zeta"), (2, "Beta"), (3, "Alpha")] { a.all.push(Win { id, pid: id.to_i32(), app: title.clone(), title: title.clone(), width: 900.0, height: 600.0, onscreen: true }) }
+        a.choose()
+        assert a.wins[a.start(false)].title == "Beta"
+        a.front = 9
+        assert a.wins[a.start(false)].title == "Zeta"
+        a.front = 1
+        a.all[1].pid = 1
+        a.config.exceptions = [Exception { app: "zeta", hide: .All }]
+        a.choose()
+        assert a.wins[a.start(false)].title == "Beta"
+    }
+    let none = app_with(0, false)
+    none.choose()
+    assert none.start(false) == 0 && none.start(true) == 0
+    none.running = [Running { pid: 3, name: "Mail" }, Running { pid: 4, name: "Notes" }]
+    none.choose()
+    assert none.wins.len() == 2 && none.start(false) == 0 && none.start(true) == 1
+}
+
+test "windows that turn up while the panel shows get a picture" {
+    let a = app_with(12, false)
+    a.config.list_from = 10
+    a.choose()
+    a.switcher.begin(12, 1, false, 0, 0)
+    a.ask_soon()
+    assert a.layout.look.style is .List && a.asks.is_none()
+    a.switcher.phase = .Shown
+    a.typed = "page 1"
+    a.choose()
+    a.ask_soon()
+    assert a.layout.look.style is .Thumbnails && a.asks.is_some()
+}
+
+test "a picture of a moment ago will do, but not of the window in use" {
+    let a = app_with(2, false)
+    a.choose()
+    let (used, other) = (a.all[0].clone(), a.all[1].clone())
+    for w in [used.clone(), other.clone()] {
+        a.shots.insert(w.id, Ref { raw: 1 })
+        a.taken.insert(w.id, (100, picture_size(w, a.layout.look.size, a.scale)))
+    }
+    assert a.still_good(other, 100 + GOOD_FOR - 1) && !a.still_good(other, 100 + GOOD_FOR) && !a.still_good(used, 100)
+    a.layout.look.size *= 2.0
+    assert !a.still_good(other, 100)
+}
+
+test "the next key is for the next window while a closed one fades out" {
+    let a = app_with(4, false)
+    a.all[3].pid = 9
+    a.choose()
+    let ids = [w.id for w in a.wins]
+    assert a.leave(a.wins[1].clone(), .Close)
+    a.choose()
+    assert [w.id for w in a.wins] == [ids[0], ids[2], ids[3]]
+    assert a.leave(a.wins[0].clone(), .Quit)
+    a.choose()
+    assert [w.id for w in a.wins] == [ids[3]]
+    assert !a.leave(a.wins[0].clone(), .Close) && !a.leave(a.wins[0].clone(), .Minimize)
+    a.leaving.clear()
+    a.choose()
+    assert a.wins.len() == 4
+}
+
+test "the numbers of the Dock are not written twice beside it" {
+    for dock in [true, false] {
+        let a = app_with(1, dock)
+        a.unread.insert(7, "3")
+        a.choose()
+        assert a.item(0).unread == (if dock { "" } else { "3" })
+    }
+}
+
+test "only a real release lets go" {
+    let seen: Option<u32> = .None
+    assert still_held(mut seen, true, 5)
+    assert still_held(mut seen, false, 5)
+    assert still_held(mut seen, true, 6)
+    assert still_held(mut seen, false, 6)
+    assert !still_held(mut seen, false, 7)
+}
+
+test "a tap that ended before the switcher opened is a release" {
+    let seen: Option<u32> = .None
+    assert !still_held(mut seen, false, 5)
+}

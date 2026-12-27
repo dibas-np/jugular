@@ -1,0 +1,395 @@
+namespace jugular
+
+const SETTINGS_W: f64 = 560.0
+const SETTINGS_H: f64 = 474.0
+const HEAD: f64 = 58.0
+const PAGE_H: f64 = 392.0
+const CONTROL_X: f64 = 210.0
+const CONTROL_W: f64 = 220.0
+const MARGIN: f64 = 24.0
+const CHECK_H: f64 = 26.0
+const LINE_H: f64 = 32.0
+const VALUE: i64 = 1000
+const TABS: [str; 4] = ["General", "Shortcuts", "Look", "Exceptions"]
+const TAB: i64 = 901
+const AGAIN: i64 = 902
+const SHOW_FILE: i64 = 903
+const START: i64 = 904
+const OPEN: i64 = 905
+const QUIT: i64 = 906
+const PICK: i64 = 907
+const REMOVE_SHORTCUT: i64 = 909
+const ADD_EXCEPTION: i64 = 910
+const TROUBLE: i64 = 911
+const UPDATE: i64 = 912
+const SHORTCUT_TAGS: i64 = 10_000
+const EXCEPTION_TAGS: i64 = 20_000
+const REMOVE: i64 = 9
+
+fn in_tab(tab: str) -> Vec<u64> { [i for i in 0..SETTINGS.len if SETTINGS[i].group == tab] }
+
+fn open_settings(slot: u64) needs { All } {
+    end_edit(slot)
+    if with(slot, { mut a => a.window.is_none() }) {
+        let (window, page) = build_settings(with(slot) { mut a => a.view })
+        with(slot) { mut a =>
+            a.window = .Some(window)
+            a.page = .Some(page)
+        }
+    }
+    show_tab(slot, with(slot) { mut a => a.tab })
+    Mac.activate(Mac.shared_app(Mac.ns_application()), true)
+    if with(slot, { mut a => a.window }) is .Some(w) { Mac.present(w, .None) }
+}
+
+fn build_settings(view: Ref) -> (Ref, Ref) needs { Mac, Ours } {
+    let (window, content) = open_window("Jugular Settings", SETTINGS_W, SETTINGS_H)
+    adopt(content, segments("Settings", [t.clone() for t in TABS], 96.0, 16.0, SETTINGS_W, view, c"setting:", TAB))
+    let page = Mac.view_init(Mac.alloc(Mac.ns_scroll()), rect(0.0, HEAD, SETTINGS_W, PAGE_H))
+    Mac.set_filled(page, false)
+    Mac.set_scroller(page, true)
+    Mac.set_scroller_hides(page, true)
+    adopt(content, page)
+    Mac.set_tag(line(content, "", rect(MARGIN, HEAD + PAGE_H + 2.0, SETTINGS_W - MARGIN * 2.0, 16.0), 12.0, REGULAR, Mac.label_color(Mac.ns_color()), CENTRE), TROUBLE)
+    with_ns("NSWindowWillCloseNotification") { n => Mac.observe(Mac.default_center(Mac.ns_center()), view, Mac.selector(c"closing:"), n, .Some(window)) }
+    (window, page)
+}
+
+fn end_edit(slot: u64) needs { Mac } {
+    if with(slot, { mut a => a.window }) is .Some(w) && Mac.focus(w) is .Some(f) && Mac.is_kind(f, Mac.ns_text()) { let _ = Mac.set_focus(w, .None) }
+}
+
+fn show_trouble(slot: u64) needs { Mac } {
+    let (window, trouble) = with(slot) { mut a => (a.window, a.trouble.clone()) }
+    if window is .Some(w) && Mac.view_with_tag(Mac.content_view(w), TROUBLE) is .Some(l) { with_ns(trouble) { t => Mac.set_text(l, t) } }
+}
+
+fn show_tab(slot: u64, at: u64) needs { All } {
+    let (window, scroll, settings, view, before, picked) = with(slot) { mut a =>
+        a.picked = std.num.min(a.picked, a.settings.shortcuts.len())
+        (a.window, a.page, a.settings.clone(), a.view, std.mem.replace(mut a.tab, at), a.picked)
+    }
+    let (.Some(w), .Some(outside)) = (window, scroll) else { return }
+    if Mac.view_with_tag(Mac.content_view(w), TAB) is .Some(tabs) { Mac.choose_segment(tabs, at.to_i64()) }
+    let was = Mac.bounds(Mac.content_view(outside)).origin
+    let page = stage(rect(0.0, 0.0, SETTINGS_W, PAGE_H))
+    let end = match TABS[at] {
+        "General" => draw_general(page, settings, with(slot) { mut a => a.update }, view)
+        "Shortcuts" => draw_shortcuts(slot, page, settings, view, picked)
+        "Exceptions" => draw_exceptions(slot, page, settings, view)
+        _ => draw_tab(page, TABS[at], settings, view, 0.0)
+    }
+    Mac.set_frame(page, rect(0.0, 0.0, SETTINGS_W, std.num.max(end + 10.0, PAGE_H)))
+    // An edit that is still open would send its action in the middle of the change of pages.
+    with(slot) { mut a => a.deaf = true }
+    end_edit(slot)
+    with(slot) { mut a => a.deaf = false }
+    // What the user clicked is on the old page, and AppKit may not be done with it.
+    if Mac.document(outside) is .Some(old) { let _ = Mac.release_later(Mac.retain(old)) }
+    Mac.set_document(outside, page)
+    Mac.scroll_to(page, if at == before { was } else { objc.CgPoint { x: 0.0, y: 0.0 } })
+    Mac.release(page)
+    show_trouble(slot)
+}
+
+fn draw_tab(page: Ref, tab: str, settings: Settings, view: Ref, y: f64) -> f64 needs { Mac } {
+    let end = y
+    let after_box = true
+    for i in in_tab(tab) {
+        let s = SETTINGS[i]
+        if end > y && (s.kind is .Switch) != after_box { end += 6.0 }
+        end = add_control(page, view, s, settings.text(s.key), end, i.to_i64() + 1)
+        after_box = s.kind is .Switch
+    }
+    end
+}
+
+fn draw_general(page: Ref, settings: Settings, update: Update, view: Ref) -> f64 needs { Mac } {
+    let status = Mac.login_status(Mac.login_item(Mac.sm_service()))
+    let _ = check(page, login_title(status), CONTROL_X, 0.0, status == OPENS_AT_LOGIN, view, c"setting:", START)
+    let end = draw_tab(page, "General", settings, view, CHECK_H) + 12.0
+    let _ = push(page, "Set Up Again…", rect(CONTROL_X, end, 122.0, 32.0), view, c"setting:", AGAIN, false)
+    let _ = push(page, "Show Settings File", rect(CONTROL_X + 130.0, end, 146.0, 32.0), view, c"setting:", SHOW_FILE, false)
+    let beside_switch = CHECK_H * 2.0 - 3.0
+    let button = push(page, "", rect(CONTROL_X + 136.0, beside_switch, 146.0, 32.0), view, c"setting:", UPDATE, false)
+    dress_update_button(button, update)
+    with_ns("This is Jugular ${own_version()}") { t => Mac.set_tip(button, t) }
+    end + 32.0
+}
+
+fn Mods.glyphs(m: Mods) -> str {
+    let out = ""
+    for (flag, glyph) in [(CONTROL, "⌃"), (OPTION, "⌥"), (COMMAND, "⌘")] { if m.flags & flag != 0 { out.push(glyph) } }
+    out
+}
+
+fn glyphs(s: Shortcut) -> str {
+    "${s.hold.glyphs()} ${match s.key { "tab" => "⇥", "space" => "␣", "grave" => "`", _ => s.key.upper() }}"
+}
+
+fn draw_shortcuts(slot: u64, page: Ref, settings: Settings, view: Ref, picked: u64) -> f64 needs { Mac, Ours } {
+    let (all, given) = with(slot) { mut a => (a.config.shortcuts.clone(), a.given.clone()) }
+    let extra = settings.shortcuts.len()
+    let first = all.len() - extra
+    let names: Vec<str> = [glyphs(all[0])]
+    for i in 0..extra { names.push(glyphs(all[first + i])) }
+    if extra < MOST_SHORTCUTS { names.push("+") }
+    let pick = segments("Shortcut", names, 56.0, 0.0, SETTINGS_W, view, c"setting:", PICK)
+    Mac.choose_segment(pick, picked.to_i64())
+    adopt(page, pick)
+    let y: f64 = 44.0
+    let x = CONTROL_X
+    if picked == 0 { y = draw_tab(page, "Shortcuts", settings, view, y) } else {
+        let values = settings.shortcuts[picked - 1]
+        for i in 0..SHORTCUT.len { y = add_control(page, view, SHORTCUT[i], text_in(SHORTCUT, values, SHORTCUT[i].key), y, SHORTCUT_TAGS + (picked.to_i64() - 1) * 10 + i.to_i64() + 1) }
+        let _ = push(page, "Remove", rect(x, y + 8.0, 86.0, 32.0), view, c"setting:", REMOVE_SHORTCUT, false)
+        x += 96.0
+    }
+    let mine = [given[i] for i in 0..given.len() if if picked == 0 { i < first } else { i == first + picked - 1 }]
+    if mine.contains(false) {
+        let colors = Mac.ns_color()
+        symbol(page, "exclamationmark.triangle.fill", rect(x, y + 15.0, 18.0, 18.0), 13.0, Mac.yellow(colors))
+        let _ = line(page, "Already in use. Choose other keys.", rect(x + 22.0, y + 15.0, 220.0, 18.0), 12.0, REGULAR, Mac.dim_color(colors), LEFT)
+    }
+    y + 40.0
+}
+
+fn draw_exceptions(slot: u64, page: Ref, settings: Settings, view: Ref) -> f64 needs { Mac } {
+    let colors = Mac.ns_color()
+    let (running, icons) = with(slot) { mut a => (a.running.clone(), a.icons.clone()) }
+    let y: f64 = 0.0
+    for i in 0..settings.exceptions.len() {
+        let e = settings.exceptions[i]
+        let tag = EXCEPTION_TAGS + i.to_i64() * 10
+        let app = text_in(EXCEPTION, e, "app")
+        let icon: Option<Ref> = .None
+        for r in running { if r.name.ascii_lower_str() == app.ascii_lower_str() { icon = icons.get_cloned(r.pid) } }
+        if icon is .Some(p) { picture(page, p, rect(MARGIN, y + 2.0, 24.0, 24.0)) }
+            else { symbol(page, "app.dashed", rect(MARGIN, y + 2.0, 24.0, 24.0), 18.0, Mac.dim_color(colors)) }
+        let _ = line(page, app, rect(56.0, y + 5.0, 110.0, 18.0), 13.0, REGULAR, Mac.label_color(colors), LEFT)
+        let _ = choices(page, view, EXCEPTION[1], text_in(EXCEPTION, e, "windows"), rect(172.0, y, 174.0, 28.0), tag + 2)
+        let _ = choices(page, view, EXCEPTION[3], text_in(EXCEPTION, e, "shortcuts"), rect(354.0, y, 144.0, 28.0), tag + 4)
+        let b = push(page, "−", rect(506.0, y - 2.0, 34.0, 32.0), view, c"setting:", tag + REMOVE, false)
+        with_ns("Remove $app") { t => Mac.set_spoken(b, t) }
+        y += 36.0
+        if text_in(EXCEPTION, e, "windows") == "title" {
+            let field = with_ns(text_in(EXCEPTION, e, "title")) { t => Mac.text_field(Mac.ns_field(), t) }
+            with_ns("Part of the title") { t => Mac.set_hint(field, t) }
+            aim(field, "Part of the title", view, tag + 3)
+            Mac.set_frame(field, rect(172.0, y - 4.0, 174.0, 22.0))
+            Mac.add_view(page, field)
+            y += 28.0
+        }
+    }
+    // The first line of a pull-down menu is its name.
+    let add = Mac.popup_init(Mac.alloc(Mac.ns_popup()), rect(MARGIN, y, 110.0, 28.0), true)
+    with_ns("Add App") { t => Mac.popup_add(add, t) }
+    for name in free_apps(running, settings) { with_ns(name) { t => Mac.popup_add(add, t) } }
+    aim(add, "Add App", view, ADD_EXCEPTION)
+    adopt(page, add)
+    if settings.exceptions.is_empty() { let _ = line(page, "Hides an app’s windows, or turns the shortcuts off in it.", rect(144.0, y + 5.0, 390.0, 18.0), 13.0, REGULAR, Mac.dim_color(colors), LEFT) }
+    y + 28.0
+}
+
+fn free_apps(running: Vec<Running>, settings: Settings) -> Vec<str> {
+    let out = [r.name.clone() for r in running if !settings.exceptions.view_of().any { e => text_in(EXCEPTION, e, "app").ascii_lower_str() == r.name.ascii_lower_str() }]
+    out.sort_by { a, b => a.ascii_lower_str().cmp(b.ascii_lower_str()) }
+    out
+}
+
+fn aim(control: Ref, name: str, target: Ref, tag: i64) needs { Mac } {
+    with_ns(name) { n => Mac.set_spoken(control, n) }
+    Mac.set_target(control, target)
+    Mac.set_action(control, Mac.selector(c"setting:"))
+    Mac.set_tag(control, tag)
+}
+
+fn choices(parent: Ref, target: Ref, s: Setting, value: str, r: objc.CgRect, tag: i64) -> Ref needs { Mac } {
+    let p = Mac.popup_init(Mac.alloc(Mac.ns_popup()), r, false)
+    for t in s.titles.split("|") { with_ns(t) { t => Mac.popup_add(p, t) } }
+    Mac.popup_choose(p, (s.options.split("|").view_of().find_index { o => o == value } ?? 0).to_i64())
+    aim(p, s.label, target, tag)
+    adopt(parent, p)
+    p
+}
+
+fn add_control(page: Ref, target: Ref, s: Setting, value: str, y: f64, tag: i64) -> f64 needs { Mac } {
+    if s.kind is .Switch {
+        explain(check(page, s.label, CONTROL_X, y, value == "true", target, c"setting:", tag), s.hint)
+        return y + CHECK_H
+    }
+    let colors = Mac.ns_color()
+    let _ = line(page, "${s.label}:", rect(MARGIN, y + 5.0, CONTROL_X - MARGIN - 8.0, 18.0), 13.0, REGULAR, Mac.label_color(colors), RIGHT)
+    if s.kind is .Number {
+        let slider = Mac.slider(Mac.ns_slider(), (std.num.parse_i64(value) ?? 0).to_f64(), s.low.to_f64(), s.high.to_f64(), target, Mac.selector(c"setting:"))
+        aim(slider, s.label, target, tag)
+        explain(slider, s.hint)
+        Mac.set_frame(slider, rect(CONTROL_X, y + 1.0, CONTROL_W, 26.0))
+        Mac.add_view(page, slider)
+        Mac.set_tag(line(page, s.amount(value), rect(CONTROL_X + CONTROL_W + 10.0, y + 5.0, 90.0, 18.0), 13.0, REGULAR, Mac.dim_color(colors), LEFT), tag + VALUE)
+    } else { explain(choices(page, target, s, value, rect(CONTROL_X, y, CONTROL_W, 28.0), tag), s.hint) }
+    y + LINE_H
+}
+
+fn Setting.amount(s: Setting, value: str) -> str { if value == "0" && !s.zero.is_empty() { s.zero.clone() } else { "$value ${s.unit}" } }
+
+fn explain(control: Ref, hint: str) needs { Mac } { if !hint.is_empty() { with_ns(hint) { t => Mac.set_tip(control, t) } } }
+
+@c_fn("jugular_setting")
+pub fn on_setting(view: Ref, cmd: objc.ObjcSel, control: Ref) {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        let tag = Mac.tag(control)
+        if slot == 0 || tag < 1 || with(slot, { mut a => a.deaf }) { return }
+        let at = if tag == TAB || tag == PICK { std.num.max(Mac.chosen_segment(control), 0).to_u64() } else { 0 }
+        let fresh = reload(slot)
+        if !fresh && (tag < EXCEPTION_TAGS || tag % 10 != 3) { end_edit(slot) }
+        match tag {
+            TAB => return show_tab(slot, at)
+            AGAIN => return open_setup(slot, .Permissions)
+            OPEN => return if !set_up(slot) { open_settings(slot) }
+            QUIT => return later(0.0, Mac.shared_app(Mac.ns_application()), c"terminate:")
+            SHOW_FILE => return show_file(slot)
+            UPDATE => return on_update_button(slot)
+            START => {
+                set_login(Mac.state(control) != 0)
+                return again(slot)
+            }
+            PICK => {
+                if at <= with(slot, { mut a => a.settings.shortcuts.len() }) {
+                    with(slot) { mut a => a.picked = at }
+                    return again(slot)
+                }
+            }
+            _ => {}
+        }
+        if fresh { return }
+        if tag == PICK || tag == REMOVE_SHORTCUT || tag == ADD_EXCEPTION { return change_rows(slot, control, tag) }
+        if tag >= SHORTCUT_TAGS { return change_list(slot, control, tag) }
+        if tag > SETTINGS.len.to_i64() { return }
+        let s = SETTINGS[(tag - 1).to_u64()]
+        let value = value_of(control, s)
+        change(slot, s.key, value)
+        if s.key == "style" && value == "thumbnails" && !Mac.may_capture() { let _ = Mac.ask_capture() }
+        if s.kind is .Number {
+            let window = with(slot) { mut a => a.window }
+            if window is .Some(w) && Mac.view_with_tag(Mac.content_view(w), tag + VALUE) is .Some(shown) { with_ns(s.amount(value)) { t => Mac.set_text(shown, t) } }
+        }
+        if s.group == "Shortcuts" { again(slot) }
+    } }
+}
+
+fn value_of(control: Ref, s: Setting) -> str needs { Mac } {
+    match s.kind {
+        .Choice => s.options.split("|")[std.num.max(Mac.popup_chosen(control), 0).to_u64()].clone()
+        .Switch => if Mac.state(control) != 0 { "true" } else { "false" }
+        .Number => "${Mac.int_value(control)}"
+        .Words => string(.Some(Mac.text_value(control)))
+    }
+}
+
+fn again(slot: u64) needs { All } { show_tab(slot, with(slot) { mut a => a.tab }) }
+
+fn change_list(slot: u64, control: Ref, tag: i64) needs { All } {
+    let settings = with(slot) { mut a => a.settings.clone() }
+    let exception = tag >= EXCEPTION_TAGS
+    let at = tag - (if exception { EXCEPTION_TAGS } else { SHORTCUT_TAGS })
+    let (row, field) = ((at / 10).to_u64(), at % 10)
+    let rows = if exception { settings.exceptions.len() } else { settings.shortcuts.len() }
+    if row >= rows || field < 1 { return }
+    if exception && field == REMOVE { settings.exceptions = [settings.exceptions[i].clone() for i in 0..rows if i != row] }
+    else if exception && field <= EXCEPTION.len.to_i64() {
+        let s = EXCEPTION[(field - 1).to_u64()]
+        let _ = set_in(EXCEPTION, mut settings.exceptions[row], s.key, value_of(control, s))
+        if s.kind is .Words { return keep(slot, move settings) }
+    }
+    else if !exception && field <= SHORTCUT.len.to_i64() {
+        let s = SHORTCUT[(field - 1).to_u64()]
+        let _ = set_in(SHORTCUT, mut settings.shortcuts[row], s.key, value_of(control, s))
+    }
+    keep(slot, move settings)
+    again(slot)
+}
+
+fn Settings.add_shortcut(mut s: Settings) {
+    let used = [(x.hold.flags, x.key.clone()) for x in s.all_shortcuts()]
+    for key in ["tab", "space", "grave", "a", "s", "d", "f", "g", "h"] {
+        if used.contains((CONTROL | OPTION, key.clone())) { continue }
+        let v: Map<str, str> = Map.new()
+        let _ = set_in(SHORTCUT, mut v, "key", key)
+        let _ = set_in(SHORTCUT, mut v, "spaces", "current")
+        s.shortcuts.push(move v)
+        return
+    }
+}
+
+fn show_file(slot: u64) needs { All } {
+    let path = settings_path()
+    if with(slot, { mut a => a.read_at.is_none() }) { save(slot, with(slot) { mut a => a.settings.clone() }) }
+    let url = with_ns(path) { p => Mac.file_url(Mac.ns_url(), p) }
+    Mac.show_files(Mac.shared_workspace(Mac.ns_workspace()), Mac.array_of(Mac.ns_array(), url))
+}
+
+fn change_rows(slot: u64, control: Ref, tag: i64) needs { All } {
+    let (settings, picked) = with(slot) { mut a => (a.settings.clone(), a.picked) }
+    if tag == PICK {
+        settings.add_shortcut()
+        picked = settings.shortcuts.len()
+    } else if tag == REMOVE_SHORTCUT {
+        if picked == 0 || picked > settings.shortcuts.len() { return }
+        settings.shortcuts = [settings.shortcuts[i].clone() for i in 0..settings.shortcuts.len() if i != picked - 1]
+        picked = 0
+    } else {
+        let name = string(Mac.popup_title(control))
+        if name.is_empty() || !free_apps([Running { pid: 0, name: name.clone() }], settings).contains(name) { return }
+        settings.exceptions.push(exception(name, "hide"))
+    }
+    with(slot) { mut a => a.picked = picked }
+    keep(slot, move settings)
+    again(slot)
+}
+
+fn change(slot: u64, key: str, value: str) needs { All } {
+    let _ = reload(slot)
+    let settings = with(slot) { mut a => a.settings.clone() }
+    if settings.set(key, value) { keep(slot, move settings) }
+}
+
+fn keep(slot: u64, move settings: Settings) needs { All } {
+    save(slot, settings)
+    apply(slot, move settings)
+}
+
+fn save(slot: u64, s: Settings) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Mac } {
+    let path = settings_file()
+    let trouble = try {
+        let folder = std.path.parent(path)?
+        std.sys.Fs.make_dir_all(folder)?
+        if with(slot, { mut a => a.broken }) {
+            let n: u64 = 1
+            while std.sys.Fs.exists("$folder/config.old$n.json")? { n += 1 }
+            let _ = std.sys.Fs.copy_file(path, "$folder/config.old$n.json")?
+        }
+        std.sys.Fs.write_atomic(path, s.write())?
+        let now = std.sys.Fs.lstat(path)?.modified
+        with(slot) { mut a =>
+            a.read_at = .Some(now)
+            a.broken = false
+        }
+        ""
+    } catch { std.sys.IoError { .. } | NotFound { .. } => "Cannot write config.json. This change lasts until you quit Jugular." }
+    if !trouble.is_empty() { say("jugular: $trouble") }
+    with(slot) { mut a => a.trouble = trouble.clone() }
+    show_trouble(slot)
+}
+
+@c_fn("jugular_reopen")
+pub fn on_reopen(view: Ref, cmd: objc.ObjcSel, app: Ref, visible: bool) -> bool {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let slot = slot_of(view)
+        if slot == 0 { return false }
+        if with(slot, { mut a => a.setup.window }) is .Some(_) { open_setup(slot, with(slot) { mut a => a.setup.page }) }
+        else if !set_up(slot) { open_settings(slot) }
+        false
+    } }
+}

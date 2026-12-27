@@ -1,0 +1,178 @@
+namespace jugular
+
+const REGULAR: f64 = 0.0
+const MEDIUM: f64 = 0.23
+const SEMIBOLD: f64 = 0.3
+const BOLD: f64 = 0.4
+const LEFT: i64 = 0
+const CENTRE: i64 = 1
+const RIGHT: i64 = 2
+const LARGE: u64 = 3
+
+@c_fn("jugular_flipped")
+pub fn on_flipped(view: Ref, cmd: objc.ObjcSel) -> bool { true }
+
+fn stage(r: objc.CgRect) -> Ref needs { Mac, Ours } {
+    let class = Mac.class_named(c"JugularStage") ?? stage_class()
+    Mac.view_init(Mac.alloc(class), r)
+}
+
+fn stage_class() -> objc.ObjcClass needs { Mac, Ours } {
+    let .Some(c) = Mac.class_new(Mac.ns_view(), c"JugularStage", 0) else { return Mac.ns_view() }
+    let _ = Mac.class_method(c, Mac.selector(c"isFlipped"), Ours.flipped().raw(), c"B@:")
+    Mac.class_done(c)
+    c
+}
+
+fn adopt(parent: Ref, child: Ref) needs { Mac } {
+    Mac.add_view(parent, child)
+    Mac.release(child)
+}
+
+fn open_window(title: str, w: f64, h: f64) -> (Ref, Ref) needs { Mac, Ours } {
+    if Mac.main_menu(Mac.shared_app(Mac.ns_application())) is .None { hidden_menu() }
+    let window = Mac.panel_init(Mac.alloc(Mac.ns_window()), rect(0.0, 0.0, w, h), TITLED | CLOSABLE | FULL_SIZE_CONTENT, BUFFERED, false)
+    Mac.set_released(window, false)
+    with_ns(title) { t => Mac.set_title(window, t) }
+    Mac.set_title_hidden(window, 1)
+    Mac.set_clear_title(window, true)
+    Mac.set_movable(window, true)
+    let content = stage(rect(0.0, 0.0, w, h))
+    Mac.set_layered(content, true)
+    Mac.set_content(window, content)
+    Mac.release(content)
+    Mac.center(window)
+    (window, content)
+}
+
+fn line(parent: Ref, text: str, r: objc.CgRect, size: f64, weight: f64, color: Ref, alignment: i64) -> Ref needs { Mac } {
+    let l = with_ns(text) { t => Mac.label(Mac.ns_field(), t) }
+    Mac.set_font(l, Mac.font_weight(Mac.ns_font(), size, weight))
+    Mac.set_text_color(l, color)
+    Mac.set_alignment(l, alignment)
+    Mac.set_break(l, CUT_AT_END)
+    Mac.set_frame(l, r)
+    Mac.add_view(parent, l)
+    l
+}
+
+fn area(parent: Ref, r: objc.CgRect, corners: f64, color: Ref, edge: Option<Ref>) -> Ref needs { Mac, Ours } {
+    let box = Mac.view_init(Mac.alloc(Mac.ns_box()), r)
+    Mac.set_box_kind(box, CUSTOM_BOX)
+    Mac.set_title_place(box, 0)
+    Mac.set_margins(box, objc.CgSize.new(0.0, 0.0))
+    Mac.set_radius(box, corners)
+    Mac.set_fill(box, color)
+    Mac.set_border(box, if edge is .Some(_) { 1.0 } else { 0.0 })
+    if edge is .Some(e) { Mac.set_border_color(box, e) }
+    let inside = stage(rect(0.0, 0.0, r.size.width, r.size.height))
+    Mac.set_content(box, inside)
+    Mac.release(inside)
+    adopt(parent, box)
+    inside
+}
+
+fn symbol(parent: Ref, name: str, r: objc.CgRect, size: f64, color: Ref) needs { Mac } { let _ = symbol_view(parent, name, r, size, color) }
+
+fn symbol_view(parent: Ref, name: str, r: objc.CgRect, size: f64, color: Ref) -> Option<Ref> needs { Mac } {
+    let image = with_ns(name) { n => Mac.symbol_image(Mac.ns_image(), n, .None) }
+    let .Some(i) = image else { return .None }
+    let v = Mac.image_view(Mac.ns_image_view(), i)
+    Mac.set_symbol(v, Mac.symbol_config(Mac.ns_symbol_config(), size, MEDIUM))
+    Mac.set_tint(v, color)
+    Mac.set_frame(v, r)
+    Mac.add_view(parent, v)
+    .Some(v)
+}
+
+fn app_icon(parent: Ref, r: objc.CgRect) needs { Mac } { if Mac.own_icon(Mac.shared_app(Mac.ns_application())) is .Some(i) { picture(parent, i, r) } }
+
+fn picture(parent: Ref, image: Ref, r: objc.CgRect) needs { Mac } {
+    let v = Mac.image_view(Mac.ns_image_view(), image)
+    Mac.set_scaling(v, FIT)
+    Mac.set_frame(v, r)
+    Mac.add_view(parent, v)
+}
+
+fn push(parent: Ref, title: str, r: objc.CgRect, target: Ref, action: std.ffi.CStr, tag: i64, main: bool) -> Ref needs { Mac } {
+    let b = with_ns(title) { t => Mac.button(Mac.ns_button(), t, target, Mac.selector(action)) }
+    Mac.set_tag(b, tag)
+    if main {
+        Mac.set_control_size(b, LARGE)
+        with_ns("\r") { k => Mac.set_key(b, k) }
+    }
+    Mac.set_frame(b, r)
+    Mac.add_view(parent, b)
+    b
+}
+
+fn check(parent: Ref, title: str, x: f64, y: f64, on: bool, target: Ref, action: std.ffi.CStr, tag: i64) -> Ref needs { Mac } {
+    let b = with_ns(title) { t => Mac.checkbox(Mac.ns_button(), t, target, Mac.selector(action)) }
+    Mac.set_state(b, if on { 1 } else { 0 })
+    Mac.set_tag(b, tag)
+    Mac.size_to_fit(b)
+    let size = Mac.bounds(b).size
+    Mac.set_frame(b, rect(x, y + 4.0, size.width, size.height))
+    Mac.add_view(parent, b)
+    b
+}
+
+fn segments(name: str, titles: Vec<str>, each: f64, y: f64, across: f64, target: Ref, action: std.ffi.CStr, tag: i64) -> Ref needs { Mac } {
+    let c = Mac.new(Mac.ns_segments())
+    Mac.set_segments(c, titles.len().to_i64())
+    for i in 0..titles.len() {
+        with_ns(titles[i]) { t => Mac.set_segment(c, t, i.to_i64()) }
+        Mac.set_segment_width(c, each, i.to_i64())
+    }
+    with_ns(name) { n => Mac.set_spoken(c, n) }
+    Mac.set_target(c, target)
+    Mac.set_action(c, Mac.selector(action))
+    Mac.set_tag(c, tag)
+    Mac.size_to_fit(c)
+    let w = Mac.bounds(c).size.width
+    Mac.set_frame(c, rect((across - w) / 2.0, y, w, 28.0))
+    c
+}
+
+fn keycap(parent: Ref, text: str, x: f64, y: f64, side: f64, down: bool) needs { Mac, Ours } {
+    let colors = Mac.ns_color()
+    let accent = Mac.accent_color(colors)
+    let edge = if down { accent } else { Mac.line_color(colors) }
+    let sink = if down { 2.0 } else { 0.0 }
+    let _ = area(parent, rect(x, y + 3.0, side, side), side * 0.2, Mac.with_alpha(Mac.black(colors), 0.22), .None)
+    let _ = area(parent, rect(x, y + sink, side, side), side * 0.2, Mac.window_color(colors), .None)
+    let top = area(parent, rect(x, y + sink, side, side), side * 0.2, if down { Mac.with_alpha(accent, 0.28) } else { Mac.card_color(colors) }, .Some(edge))
+    let size = side * 0.42
+    let _ = line(top, text, rect(0.0, (side - size * 1.3) / 2.0, side, size * 1.3), size, MEDIUM, if down { accent } else { Mac.label_color(colors) }, CENTRE)
+}
+
+fn clear(view: Ref) needs { Mac } {
+    // AppKit may still be using a view that was clicked, until the event ends.
+    let _ = Mac.release_later(Mac.retain(Mac.views(view)))
+    Mac.set_views(view, Mac.no_views(Mac.ns_array()))
+}
+
+fn gently(seconds: f64, f: () -> ()) needs { Mac } {
+    let c = Mac.ns_animation()
+    Mac.group_begin(c)
+    let now = Mac.group(c)
+    Mac.set_duration(now, seconds)
+    Mac.set_timing(now, Mac.timing(Mac.ca_timing(), 0.23, 1.0, 0.32, 1.0))
+    f()
+    Mac.group_end(c)
+}
+
+fn still() -> bool needs { Mac } { Mac.reduces_motion(Mac.shared_workspace(Mac.ns_workspace())) }
+
+fn rise(view: Ref) needs { Mac } {
+    let .Some(l) = Mac.layer(view) else { return }
+    for (path, from) in [("opacity", 0.45f64), ("transform.translation.y", 8.0f64)] {
+        if path != "opacity" && still() { continue }
+        let a = with_ns(path) { p => Mac.basic(Mac.ca_basic(), p) }
+        Mac.set_from(a, Mac.number_double(Mac.ns_number(), from))
+        Mac.set_duration(a, 0.2)
+        Mac.set_timing(a, Mac.timing(Mac.ca_timing(), 0.23, 1.0, 0.32, 1.0))
+        with_ns(path) { p => Mac.animate(l, a, .Some(p)) }
+    }
+}
+

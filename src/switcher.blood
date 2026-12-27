@@ -1,0 +1,124 @@
+namespace jugular
+
+@derive(Copy, Eq, Show)
+pub enum Input {
+    Tab { back: bool, which: u64 }
+    TabUp
+    Left, Right, Up, Down
+    Enter, Escape
+    Hover { at: u64 }
+    Click { at: u64 }
+    Key { deed: Deed }
+    Button { at: u64, deed: Deed }
+    Tick { held: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Nothing
+    Open { back: bool, which: u64 }
+    Show
+    Redraw
+    Focus { at: u64 }
+    Do { at: u64, deed: Deed }
+    Close
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Waiting, Shown }
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Keys, Dock }
+
+const REPEAT_AFTER: u64 = 400_000_000
+const REPEAT_EVERY: u64 = 90_000_000
+
+pub struct Switcher {
+    pub phase: Phase = .Idle
+    pub mode: Mode = .Keys
+    pub at: u64 = 0
+    pub count: u64 = 0
+    show_at: u64 = 0
+    repeat_at: Option<u64> = .None
+    back: bool = false
+}
+
+pub fn Switcher.begin(mut s: Switcher, count: u64, at: u64, back: bool, now: u64, delay: u64) {
+    s = Switcher { phase: .Waiting, count, at, show_at: now + delay, back, repeat_at: .Some(now + REPEAT_AFTER) }
+}
+
+pub fn Switcher.preview(mut s: Switcher, count: u64) { s = Switcher { phase: .Shown, mode: .Dock, count, at: count } }
+
+pub fn Switcher.recount(mut s: Switcher, count: u64, at: Option<u64>) {
+    let none = s.at >= s.count
+    s.count = count
+    s.at = at ?? (if none || count == 0 { count } else { std.num.min(s.at, count - 1) })
+}
+
+fn Switcher.step(mut s: Switcher, back: bool) -> Action {
+    if s.count == 0 { return .Nothing }
+    s.at = if s.at >= s.count { if back { s.count - 1 } else { 0 } } else if back { (s.at + s.count - 1) % s.count } else { (s.at + 1) % s.count }
+    .Redraw
+}
+
+fn Switcher.finish(mut s: Switcher, action: Action) -> Action {
+    s.phase = .Idle
+    s.repeat_at = .None
+    action
+}
+
+fn Switcher.commit(mut s: Switcher) -> Action {
+    s.finish(if s.at >= s.count { .Close } else { .Focus { at: s.at } })
+}
+
+pub fn Switcher.take(mut s: Switcher, input: Input, layout: Layout, now: u64) -> Action {
+    if input is .Tab { back, which } && (s.phase is .Idle || s.mode is .Dock) { return .Open { back, which } }
+    if s.phase is .Idle { return .Nothing }
+    match input {
+        .Tab { back, .. } => {
+            s.back = back
+            s.repeat_at = .Some(now + REPEAT_AFTER)
+            s.step(back)
+        }
+        .TabUp => {
+            s.repeat_at = .None
+            .Nothing
+        }
+        .Left => s.step(true)
+        .Right => s.step(false)
+        .Up | .Down => {
+            if s.count == 0 { return .Nothing }
+            if s.at < layout.tiles.len() { s.at = layout.vertical(s.at, input is .Down) }
+            .Redraw
+        }
+        .Enter => s.commit()
+        .Escape => s.finish(.Close)
+        .Hover { at } => {
+            if at >= s.count || at == s.at { return .Nothing }
+            s.at = at
+            .Redraw
+        }
+        .Click { at } => {
+            if at >= s.count { return .Nothing }
+            s.at = at
+            s.commit()
+        }
+        .Key { deed } => if s.at < s.count { .Do { at: s.at, deed } } else { .Nothing }
+        .Button { at, deed } => if at < s.count { .Do { at, deed } } else { .Nothing }
+        .Tick { held } => if s.mode is .Dock { .Nothing } else { s.tick(held, now) }
+    }
+}
+
+fn Switcher.tick(mut s: Switcher, held: bool, now: u64) -> Action {
+    if !held { return s.commit() }
+    if s.phase is .Waiting && now >= s.show_at {
+        s.phase = .Shown
+        return .Show
+    }
+    if s.repeat_at is .Some(at) && now >= at {
+        s.repeat_at = .Some(now + REPEAT_EVERY)
+        let end = if s.back { 0 } else { std.num.max(s.count, 1) - 1 }
+        if s.at != end { return s.step(s.back) }
+    }
+    .Nothing
+}

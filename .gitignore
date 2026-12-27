@@ -1,0 +1,4 @@
+build/
+.blood/
+.DS_Store
+support/*.mp4

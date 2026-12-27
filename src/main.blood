@@ -1,0 +1,240 @@
+namespace jugular
+
+const BUNDLE: str = "com.dibas.Jugular"
+
+const HELP: str = """
+Jugular switches between windows. Hold Option and press Tab.
+
+  jugular                   run
+  jugular --list            print the windows it would offer
+  jugular --bench           measure how long each step takes with the windows open now
+  jugular --snap FILE.png [NAME=VALUE...]
+                            draw the panel with made-up windows and these settings.
+                            type=TEXT searches, and dock=yes draws a preview beside the Dock.
+                            window=NAME draws a page of the setup (welcome, asked, allowed, try, tried,
+                            help) or a tab of the settings, such as Look
+  jugular --quit            quit the running Jugular
+  jugular --restore         give Command-Tab back to macOS
+
+Open Jugular again while it runs to change its settings.
+"""
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let args = std.os.args()
+        let command = args.get_cloned(0) ?? ""
+        pooled() {
+            match command {
+                "" => run()
+                "--list" => list()
+                "--bench" => bench()
+                "--snap" if args.len() >= 2 => snap(args[1], args.slice(2, args.len()))
+                "--get-update" => get_update()
+                "--quit" => quit()
+                "--restore" => {
+                    for id in SYSTEM_KEYS { set_system_key(id, true) }
+                    remember_number("took", 0)
+                    if system_key_switch() == 0 { 1 } else { 0 }
+                }
+                "--help" => {
+                    say(HELP)
+                    0
+                }
+                _ => {
+                    say(HELP)
+                    2
+                }
+            }
+        }
+    } }
+}
+
+fn since(app: Option<Ref>, without: f64) -> f64 needs { Mac } { if app is .Some(a) && Mac.app_since(a) is .Some(d) { Mac.seconds(d) } else { without } }
+
+fn take_over() needs { All } {
+    let others = with_ns(BUNDLE) { id => Mac.running_named(Mac.ns_running(), id) }
+    let mine = since(running(Mac.pid()), 1.0e18)
+    let pids = [Mac.app_pid(Mac.at(others, i)) for i in 0..Mac.count(others) if Mac.app_pid(Mac.at(others, i)) != Mac.pid() && since(.Some(Mac.at(others, i)), 0.0) <= mine]
+    for pid in pids { if running(pid) is .Some(app) { let _ = Mac.app_quit(app) } }
+    let start = std.perf.now_ns()
+    while pids.view_of().any({ pid => Mac.send_signal(pid, 0) == 0 }) {
+        if std.perf.now_ns() - start > 3_000_000_000 {
+            for pid in pids { if running(pid) is .Some(app) { let _ = Mac.app_kill(app) } }
+            return
+        }
+        with_ns("kCFRunLoopDefaultMode") { mode => { let _ = Mac.loop_run(mode, 0.02, false) } }
+    }
+}
+
+fn run() -> u8 needs { All } {
+    take_over()
+    let app = Mac.shared_app(Mac.ns_application())
+    let _ = Mac.set_policy(app, NO_DOCK_ICON)
+    let slot = build(Mac.pid())
+    let view = with(slot) { mut a =>
+        a.runs = true
+        a.view
+    }
+    Mac.set_delegate(app, view)
+    let workspace = Mac.workspace_center(Mac.shared_workspace(Mac.ns_workspace()))
+    for name in ["NSWorkspaceDidActivateApplicationNotification", "NSWorkspaceDidDeactivateApplicationNotification", "NSWorkspaceActiveSpaceDidChangeNotification"
+        "NSWorkspaceDidLaunchApplicationNotification", "NSWorkspaceDidTerminateApplicationNotification"] {
+        with_ns(name) { n => Mac.observe(workspace, view, Mac.selector(c"appChanged:"), n, .None) }
+    }
+    let layouts = Mac.default_center(Mac.ns_far_center())
+    with_ns("com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged") { n => Mac.observe_far(layouts, view, Mac.selector(c"appChanged:"), n, .None, DELIVER_AT_ONCE) }
+    with_ns("NSApplicationWillTerminateNotification") { n => Mac.observe(Mac.default_center(Mac.ns_center()), view, Mac.selector(c"quitting:"), n, .None) }
+    let handler: u64 = 0
+    let kinds = [EventKind { class: KEYBOARD, kind: PRESSED }, EventKind { class: KEYBOARD, kind: RELEASED }]
+    if Mac.key_handler(Mac.key_target(), Ours.key(), 2, kinds, slot, mut handler) != 0 {
+        say("jugular: macOS gives it no shortcuts")
+        return 1
+    }
+    hear_signals()
+    let _ = reload(slot)
+    let sets_up = set_up(slot)
+    if !sets_up && with(slot, { mut a => a.config.style is .Thumbnails }) && !Mac.may_capture() { let _ = Mac.ask_capture() }
+    show_menu(slot)
+    // Apps are slow to answer the first time, so this waits until macOS sees that Jugular has started.
+    with(slot) { mut a => a.noticed = true }
+    later(0.0, view, c"noticed:")
+    discard(beside_app(installed_app()))
+    later(SOON_AFTER_START, view, c"updates:")
+    Mac.run(app)
+    0
+}
+
+fn list() -> u8 needs { Private, std.sys.Stdio } {
+    let memory = Memory {}
+    let recents: Vec<u32> = []
+    let start = std.perf.now_ns()
+    let wins = scan(mut memory, mut recents, 0)
+    let first = std.perf.now_ns()
+    let _ = scan(mut memory, mut recents, 0)
+    for w in wins {
+        let place = if w.minimized { "minimized" } else if w.hidden { "hidden" } else if w.fullscreen { "full screen" } else if w.onscreen { "here" } else { "elsewhere" }
+        // No titles: any program can start this one, which may read them when that one may not.
+        say("${w.id}\t$place\t${clean(w.app)}\t${if w.title.is_empty() { "no title" } else { "has a title" }}")
+    }
+    for w in without_window(running_apps(), wins, Mac.pid()) { say("-\tno window\t${clean(w.app)}") }
+    say("${wins.len()} windows, first look ${(first - start) / 1000} us, second look ${(std.perf.now_ns() - first) / 1000} us")
+    0
+}
+
+fn quit() -> u8 needs { Mac, std.sys.Stdio } {
+    let apps = with_ns(BUNDLE) { id => Mac.running_named(Mac.ns_running(), id) }
+    if Mac.count(apps) == 0 {
+        say("jugular: not running")
+        return 1
+    }
+    for i in 0..Mac.count(apps) { let _ = Mac.app_quit(Mac.at(apps, i)) }
+    0
+}
+
+const SAMPLES: [(str, str, f64, str); 7] = [
+    ("Mail", "Inbox", 1.6, "Sonoma"), ("Notes", "Shopping list", 1.2, "iMac Yellow"), ("Calendar", "December 2026", 1.5, "iMac Orange"), ("Preview", "", 0.7, "iMac Purple")
+    ("Maps", "Kathmandu", 1.7, ""), ("Music", "A very long title that cannot possibly fit into its tile", 1.4, "iMac Pink"), ("Photos", "Library", 1.6, "Radial Sky Blue")
+]
+
+fn snap(path: str, words: Vec<str>) -> u8 needs { All } {
+    let _ = Mac.shared_app(Mac.ns_application())
+    let slot = build(0)
+    let settings = Settings {}
+    let (typed, dock, page) = ("", false, "")
+    for word in words {
+        let parts = word.split("=")
+        let (key, value) = (parts[0].clone(), std.text.join(parts.slice(1, parts.len()), "="))
+        if key == "type" { typed = move value } else if key == "window" { page = move value } else if key == "dock" && value == "yes" { dock = true } else if !settings.set(key, value) {
+            say("jugular: no setting takes $word")
+            return 2
+        }
+    }
+    if !page.is_empty() {
+        with(slot) { mut a => a.settings = settings.clone() }
+        let .Some(w) = window_page(slot, page) else {
+            say("jugular: no window is called $page")
+            return 2
+        }
+        if settings.text("theme") != "system" {
+            let look = with_ns(if settings.text("theme") == "dark" { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" }) { n => Mac.appearance(Mac.ns_appearance(), n) }
+            Mac.set_appearance(w, look)
+        }
+        // The frame of the content has the title bar and the background too.
+        let whole = Mac.superview(Mac.content_view(w)) ?? Mac.content_view(w)
+        return write_picture(whole, path)
+    }
+    let workspace = Mac.shared_workspace(Mac.ns_workspace())
+    for i in 0..SAMPLES.len {
+        let (app, title, aspect, wallpaper) = SAMPLES[i]
+        let icon = with_ns("/System/Applications/$app.app") { p => Mac.retain(Mac.file_icon(workspace, p)) }
+        let shot: Option<Ref> = with_ns("/System/Library/Desktop Pictures/$wallpaper.heic") { p =>
+            if Mac.image_file(Mac.alloc(Mac.ns_image()), p) is .Some(image) { Mac.picture(image, 0, .None, .None) } else { .None }
+        }
+        with(slot) { mut a =>
+            a.icons.insert(i.to_i32(), icon)
+            if shot is .Some(s) { a.shots.insert(i.to_u32(), s) }
+            a.all.push(Win { id: i.to_u32(), pid: i.to_i32(), app: app.clone(), title: title.clone(), width: 600.0 * aspect, height: 600.0, minimized: i == 5, fullscreen: i == 6 })
+            if i < 2 { a.unread.insert(i.to_i32(), if i == 0 { "12" } else { "3" }) }
+        }
+    }
+    with(slot) { mut a =>
+        a.config = settings.config()
+        // Glass and frost need a screen behind them.
+        a.config.material = .Solid
+        a.typed = typed.clone()
+        a.screen = Tile { x: 0.0, y: 0.0, w: 1512.0, h: 900.0 }
+        if dock {
+            a.switcher.preview(0)
+            a.all.truncate(3)
+        }
+        a.choose()
+        let now = std.perf.now_ns()
+        if dock {
+            a.switcher.preview(a.wins.len())
+            a.switcher.at = 1
+        } else { a.switcher.begin(a.wins.len(), if a.typed.is_empty() { 1 } else { 0 }, false, now, 0) }
+    }
+    dress(slot)
+    place(slot)
+    write_picture(with(slot) { mut a => a.backdrop ?? a.view }, path)
+}
+
+fn window_page(slot: u64, name: str) -> Option<Ref> needs { All } {
+    for i in 0..TABS.len {
+        if TABS[i] != name { continue }
+        let running = running_apps()
+        with(slot) { mut a =>
+            a.tab = i
+            a.running = running.clone()
+            if name == "Shortcuts" {
+                a.settings.add_shortcut()
+                a.settings.add_shortcut()
+                a.picked = 1
+            }
+            if name == "Exceptions" { a.settings.exceptions = [exception("Mail", "title"), exception("Finder", "none"), exception("Steam", "show")] }
+            a.config = a.settings.config()
+        }
+        open_settings(slot)
+        return with(slot) { mut a => a.window }
+    }
+    if name == "help" { return .Some(build_coach(advice(.Switching, "27.3", .Files)).0) }
+    let scene = match name {
+        "welcome" => Scene {}, "asked" => Scene { switching: .Asked }, "allowed" => Scene { switching: .Allowed, pictures: .Allowed }
+        "try" => Scene { page: .Shortcut, held: true, pressed: true }, "tried" => Scene { page: .Shortcut, hold: Mods { flags: COMMAND }, tried: true, login: 1 }
+        _ => return .None
+    }
+    let (window, content) = open_window("Set Up Jugular", SETUP_W, SETUP_H)
+    draw_scene(content, scene, .None, with(slot) { mut a => a.view })
+    .Some(window)
+}
+
+fn write_picture(view: Ref, path: str) -> u8 needs { Mac, std.sys.Stdio } {
+    let size = Mac.frame(view).size
+    let area = rect(0.0, 0.0, size.width, size.height)
+    let .Some(bitmap) = Mac.bitmap(view, area) else { return 1 }
+    Mac.draw_into(view, area, bitmap)
+    let .Some(png) = Mac.encode(bitmap, PNG, Mac.dictionary(Mac.ns_dictionary())) else { return 1 }
+    let written = with_ns(path) { p => Mac.write(png, p, true) }
+    if !written { say("jugular: cannot write $path") }
+    if written { 0 } else { 1 }
+}

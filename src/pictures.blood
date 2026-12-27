@@ -1,0 +1,157 @@
+namespace jugular
+
+/// A window as ScreenCaptureKit knows it, which it takes 100 ms to tell. It stays good until the window
+/// changes its size.
+@derive(Copy)
+struct Source { window: Option<Ref>, w: f64, h: f64 }
+
+struct Shot { slot: u64, round: u64, id: u32, image: Option<Ref>, size: (u64, u64) }
+
+fn deliver(move s: Shot) needs { Mac } { Mac.on_main(Mac.main_queue(), std.hot.box_new_shared<Shot>(move s), Mac.captured()) }
+
+fn App.source(a: App, id: u32) -> Option<Source> {
+    let .Some(at) = a.all.view_of().find_index { w => w.id == id } else { return .None }
+    let .Some(s) = a.sources.get_cloned(id) else { return .None }
+    if s.w == a.all[at].width && s.h == a.all[at].height { .Some(s) } else { .None }
+}
+
+const GOOD_FOR: u64 = 5_000_000_000
+
+fn App.still_good(a: App, w: Win, now: u64) -> bool {
+    let .Some((at, size)) = a.taken.get_cloned(w.id) else { return false }
+    a.shots.contains(w.id) && w.id != a.all[0].id && now - at < GOOD_FOR && size == picture_size(w, a.layout.look.size, a.scale)
+}
+
+fn find_sources(slot: u64) needs { Mac, objc.BlockRuntime } {
+    if !Mac.may_capture() { return }
+    let now = std.perf.now_ns()
+    let (lacks, round) = with(slot) { mut a =>
+        let fresh = if a.layout.look.style is .Thumbnails { [w.id for w in a.wins if !w.windowless && !a.asked.contains(w.id) && !a.still_good(w, now)] } else { [] }
+        for id in fresh {
+            let _ = a.asked.insert(id)
+            a.wanted.push(id)
+        }
+        (fresh.view_of().any { id => if a.source(id) is .Some(s) { s.window is .None } else { true } }, a.round)
+    }
+    capture_more(slot)
+    if lacks { ask_sources(slot, round) }
+}
+
+/// macOS needs some 25 ms for each picture, one after the other. So the first ones are there before the panel opens for the first time.
+fn first_pictures(slot: u64) needs { All } {
+    if !Mac.may_capture() || with(slot, { mut a => !(a.config.style is .Thumbnails) || !(a.switcher.phase is .Idle) || !a.shots.is_empty() }) { return }
+    look(slot, [])
+    let (area, scale) = pointer_screen(true)
+    let round = with(slot) { mut a =>
+        a.screen = area
+        a.scale = scale
+        a.choose()
+        a.wanted = [w.id for w in a.wins if !w.windowless]
+        a.round
+    }
+    ask_sources(slot, round)
+}
+
+fn ask_sources(slot: u64, round: u64) needs { Mac, objc.BlockRuntime } {
+    let done = Mac.answer() { content, _error =>
+        deliver(Shot { slot, round, id: 0, size: (0, 0), image: if content is .Some(c) { .Some(Mac.retain(Mac.content_windows(c))) } else { .None } })
+    }
+    Mac.content(Mac.sc_content(), true, false, done)
+    objc.once_block_release(move done)
+}
+
+fn learn_sources(slot: u64, list: Ref) needs { Mac } {
+    let named: Map<u32, Ref> = Map.new()
+    for i in 0..Mac.count(list) {
+        let w = Mac.at(list, i)
+        named.insert(Mac.content_id(w), w)
+    }
+    let sizes = with(slot) { mut a => [(w.id, w.width, w.height) for w in a.all] }
+    let dead: Vec<Ref> = []
+    for (id, w, h) in sizes {
+        let window: Option<Ref> = if named.get_cloned(id) is .Some(n) { .Some(Mac.retain(n)) } else { .None }
+        let old = with(slot) { mut a =>
+            let old = a.sources.remove(id)
+            a.sources.insert(id, Source { window, w, h })
+            old
+        }
+        if old is .Some(s) && s.window is .Some(o) { dead.push(o) }
+    }
+    for o in dead { Mac.release(o) }
+}
+
+@c_fn("jugular_captured")
+pub fn on_captured(handle: u64) {
+    provide { Mac, objc.BlockSys, objc.DarwinBlockRuntime } {
+        pooled() {
+            let Shot { slot, round, id, image, size } = std.hot.box_into_inner<Shot>(handle)
+            if id == 0 {
+                if image is .Some(list) {
+                    learn_sources(slot, list)
+                    Mac.release(list)
+                }
+                return capture_more(slot)
+            }
+            let old: Option<Ref> = with(slot) { mut a =>
+                if round == a.round { a.busy -= 1 }
+                let .Some(shot) = image else { return .None }
+                if !a.all.view_of().any({ w => w.id == id }) { return .Some(shot) }
+                let old = a.shots.remove(id)
+                a.shots.insert(id, shot)
+                a.taken.insert(id, (std.perf.now_ns(), size))
+                old
+            }
+            if image is .Some(_) { show_picture(slot, id) }
+            if old is .Some(o) { Mac.release(o) }
+            capture_more(slot)
+        }
+    }
+}
+
+fn show_picture(slot: u64, id: u32) needs { Mac } {
+    let (layer, item, look, h, scale) = with(slot) { mut a =>
+        let at = a.wins.view_of().find_index { w => w.id == id } ?? a.wins.len()
+        let shows = !(a.switcher.phase is .Idle) && at < a.shown() && at < a.layers.pictures.len()
+        let layer: Option<Ref> = if shows { .Some(a.layers.pictures[at]) } else { .None }
+        let item: Option<Item> = if shows { .Some(a.item(at)) } else { .None }
+        (layer, item, a.layout.look, a.layout.h, a.scale)
+    }
+    if layer is .Some(l) && item is .Some(i) { at_once() { place_picture(l, i, look, h, scale) } }
+}
+
+fn capture_more(slot: u64) needs { Mac, objc.BlockRuntime } {
+    while true {
+        let next: Option<(u64, u32, Ref, (u64, u64))> = with(slot) { mut a =>
+            if a.busy >= CAPTURES { return .None }
+            let found: Option<(u32, Ref)> = .None
+            for id in a.wanted { if found is .None && a.source(id) is .Some(s) && s.window is .Some(w) { found = .Some((id, w)) } }
+            let .Some((id, window)) = found else { return .None }
+            a.wanted.retain { other => other != id }
+            let at = a.all.view_of().find_index { w => w.id == id } ?? 0
+            a.busy += 1
+            .Some((a.round, id, window, picture_size(a.all[at], a.layout.look.size, a.scale)))
+        }
+        let .Some((round, id, window, size)) = next else { break }
+        capture(slot, round, window, id, size)
+    }
+}
+
+fn picture_size(w: Win, height: f64, scale: f64) -> (u64, u64) {
+    let (pw, ph) = fit(w.width / w.height, height * WIDEST, height)
+    (std.num.max((pw * scale).to_u64(), 1), std.num.max((ph * scale).to_u64(), 1))
+}
+
+fn capture(slot: u64, round: u64, window: Ref, id: u32, size: (u64, u64)) needs { Mac, objc.BlockRuntime } {
+    let filter = Mac.filter_init(Mac.alloc(Mac.sc_filter()), window)
+    let config = Mac.new(Mac.sc_config())
+    Mac.set_width(config, size.0)
+    Mac.set_height(config, size.1)
+    Mac.set_cursor(config, false)
+    let done = Mac.answer() { image, _error =>
+        deliver(Shot { slot, round, id, size, image: if image is .Some(im) { .Some(Mac.retain(im)) } else { .None } })
+    }
+    Mac.capture(Mac.sc_shots(), filter, config, done)
+    objc.once_block_release(move done)
+    Mac.release(filter)
+    Mac.release(config)
+}

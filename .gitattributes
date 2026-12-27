@@ -1,0 +1,7 @@
+* text=auto eol=lf
+# GitHub does not know Blood yet, and would name another language.
+*.swift linguist-detectable=false
+*.sh linguist-detectable=false
+*.py linguist-detectable=false
+*.rb linguist-detectable=false
+*.pdf binary
