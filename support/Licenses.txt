@@ -1,4 +1,4 @@
-Jugular contains compiled parts of Blood 0.0.23, which come with these licenses.
+Jugular contains compiled parts of Blood 0.0.26, which come with these licenses.
 Check this list against Blood's THIRD-PARTY-NOTICES.md when `package.blood` moves to another version.
 
 ================ Blood, and its number formatting, which follows Żmij ================

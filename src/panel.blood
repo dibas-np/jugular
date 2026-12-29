@@ -280,7 +280,8 @@ pub fn on_mouse_moved(view: Ref, cmd: objc.ObjcSel, event: Ref) {
     provide { std.Unsafe } { provide { Mac, SkyLight, Ours, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
         let slot = slot_of(view)
         if slot == 0 { return }
-        let hovers = with(slot) { mut a => a.config.hover || a.switcher.mode is .Dock }
+        let p = Mac.mouse(Mac.ns_event())
+        let hovers = with(slot) { mut a => a.switcher.points(p.x, p.y) && (a.config.hover || a.switcher.mode is .Dock) }
         let at = under(slot, event)
         if hovers && at is .Some(u) { send(slot, .Hover { at: u.0 }) }
         point_at(slot, button_under(slot, at))

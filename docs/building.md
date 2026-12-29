@@ -2,11 +2,11 @@
 
 You need a Mac with Apple silicon and Xcode's command line tools.
 
-1. Install Blood 0.0.23:
+1. Install Blood 0.0.26:
 
 	```sh
-	curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh
-	sh install.sh --version 0.0.23
+	curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.26/tools/install/install.sh
+	sh install.sh --version 0.0.26
 	```
 
 2. Build Jugular, copy it to Applications, and open it:

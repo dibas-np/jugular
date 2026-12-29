@@ -366,6 +366,7 @@ fn type_letter(slot: u64, letter: u32) needs { All } {
         if letter != 0 { std.text.push_scalar(mut a.typed, letter) }
         else { a.typed = a.typed[0..a.typed.len() - 1].clone() }
         a.choose()
+        a.switcher.rest()
         a.switcher.recount(a.wins.len(), if a.wins.is_empty() { .None } else if a.typed.is_empty() { .Some(a.start(false)) } else { .Some(0) })
         a.ask_soon()
         false

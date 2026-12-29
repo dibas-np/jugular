@@ -22,8 +22,8 @@ jobs:
           persist-credentials: false
       - name: Install Blood
         run: |
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh
-          sh install.sh --version 0.0.23
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.sh
+          sh install.sh --version 0.0.26
           rm install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch

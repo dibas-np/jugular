@@ -5,7 +5,7 @@
 # Jugular
 
 Every window on your Mac, one shortcut away.<br>
-The panel appears in about 50 ms. The app is 0.9 MB.<br>
+The panel appears in under 60 ms. The app is 0.9 MB.<br>
 Free, open source, and written in [Blood](https://blood-lang.org).
 
 **[Download for Mac](https://github.com/dibas-np/jugular/releases/latest/download/Jugular.dmg)** or `brew install --cask dibas-np/tap/jugular`<br>

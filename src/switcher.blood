@@ -30,6 +30,11 @@ pub enum Phase { Idle, Waiting, Shown }
 @derive(Copy, Eq, Show)
 pub enum Mode { Keys, Dock }
 
+/// A key press puts the pointer at rest. Until it has really moved, a nudge or the panel that opens under it chooses nothing.
+@derive(Copy, Eq, Show)
+enum Pointer { Unseen, Resting { x: f64, y: f64 }, Moving }
+
+const NUDGE: f64 = 24.0
 const REPEAT_AFTER: u64 = 400_000_000
 const REPEAT_EVERY: u64 = 90_000_000
 
@@ -41,13 +46,14 @@ pub struct Switcher {
     show_at: u64 = 0
     repeat_at: Option<u64> = .None
     back: bool = false
+    pointer: Pointer = .Unseen
 }
 
 pub fn Switcher.begin(mut s: Switcher, count: u64, at: u64, back: bool, now: u64, delay: u64) {
     s = Switcher { phase: .Waiting, count, at, show_at: now + delay, back, repeat_at: .Some(now + REPEAT_AFTER) }
 }
 
-pub fn Switcher.preview(mut s: Switcher, count: u64) { s = Switcher { phase: .Shown, mode: .Dock, count, at: count } }
+pub fn Switcher.preview(mut s: Switcher, count: u64) { s = Switcher { phase: .Shown, mode: .Dock, count, at: count, pointer: .Moving } }
 
 pub fn Switcher.recount(mut s: Switcher, count: u64, at: Option<u64>) {
     let none = s.at >= s.count
@@ -55,7 +61,20 @@ pub fn Switcher.recount(mut s: Switcher, count: u64, at: Option<u64>) {
     s.at = at ?? (if none || count == 0 { count } else { std.num.min(s.at, count - 1) })
 }
 
+/// Whether a pointer that moved to this place on the screen may choose.
+pub fn Switcher.points(mut s: Switcher, x: f64, y: f64) -> bool {
+    match s.pointer {
+        .Unseen => s.pointer = .Resting { x, y }
+        .Resting { x: from_x, y: from_y } => if std.num.max((x - from_x).abs(), (y - from_y).abs()) >= NUDGE { s.pointer = .Moving }
+        .Moving => {}
+    }
+    s.pointer is .Moving
+}
+
+pub fn Switcher.rest(mut s: Switcher) { if s.mode is .Keys { s.pointer = .Unseen } }
+
 fn Switcher.step(mut s: Switcher, back: bool) -> Action {
+    s.rest()
     if s.count == 0 { return .Nothing }
     s.at = if s.at >= s.count { if back { s.count - 1 } else { 0 } } else if back { (s.at + s.count - 1) % s.count } else { (s.at + 1) % s.count }
     .Redraw
@@ -87,6 +106,7 @@ pub fn Switcher.take(mut s: Switcher, input: Input, layout: Layout, now: u64) ->
         .Left => s.step(true)
         .Right => s.step(false)
         .Up | .Down => {
+            s.rest()
             if s.count == 0 { return .Nothing }
             if s.at < layout.tiles.len() { s.at = layout.vertical(s.at, input is .Down) }
             .Redraw
@@ -103,7 +123,10 @@ pub fn Switcher.take(mut s: Switcher, input: Input, layout: Layout, now: u64) ->
             s.at = at
             s.commit()
         }
-        .Key { deed } => if s.at < s.count { .Do { at: s.at, deed } } else { .Nothing }
+        .Key { deed } => {
+            s.rest()
+            if s.at < s.count { .Do { at: s.at, deed } } else { .Nothing }
+        }
         .Button { at, deed } => if at < s.count { .Do { at, deed } } else { .Nothing }
         .Tick { held } => if s.mode is .Dock { .Nothing } else { s.tick(held, now) }
     }

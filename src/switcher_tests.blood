@@ -65,6 +65,28 @@ test "the pointer selects and clicks" {
     assert s.take(.Click { at: 0 }, Layout {}, 100 * MS) == .Focus { at: 0 }
 }
 
+test "a pointer at rest does not choose until it really moves" {
+    let s = opened(4, false)
+    assert !s.points(500.0, 300.0) && !s.points(500.0, 300.0) && !s.points(510.0, 290.0)
+    assert s.points(500.0, 330.0) && s.points(500.0, 331.0)
+}
+
+test "a key press puts the pointer at rest again" {
+    for key in [Input.Tab { back: false, which: 0 }, .Left, .Down, .Key { deed: .Close }] {
+        let s = opened(4, false)
+        let _ = s.points(500.0, 300.0)
+        assert s.points(600.0, 300.0)
+        let _ = s.take(key, Layout {}, 1)
+        assert !s.points(601.0, 300.0) && s.points(650.0, 300.0)
+    }
+}
+
+test "beside the Dock the pointer chooses at once" {
+    let s = Switcher {}
+    s.preview(3)
+    assert s.points(500.0, 300.0)
+}
+
 test "a held key repeats, stops at the end, and stops when it comes up" {
     let s = opened(4, false)
     let now: u64 = 0
